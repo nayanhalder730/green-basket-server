@@ -1,6 +1,7 @@
 import express from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
+import authRoutes from "./routes/authRoutes.js";
 
 const app = express();
 
@@ -15,6 +16,8 @@ app.use(
 
 app.use(express.json());
 app.use(cookieParser());
+
+app.use("/api/auth", authRoutes);
 
 app.get("/api/health", (req, res) => {
   res.status(200).json({
@@ -37,14 +40,14 @@ app.use((err, req, res, _next) => {
   const statusCode = err.statusCode || err.status || 500;
   const message = err.message || "Internal server error";
 
-  if (process.env.NODE_ENV !== "production") {
+  if (statusCode >= 500 && process.env.NODE_ENV !== "production") {
     console.error(err);
   }
 
   res.status(statusCode).json({
     success: false,
     message,
-    ...(process.env.NODE_ENV === "development" ? { stack: err.stack } : {}),
+    ...(err.errors ? { errors: err.errors } : {}),
   });
 });
 

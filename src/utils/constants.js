@@ -21,3 +21,5 @@ export const AUTH_PROVIDERS = Object.freeze({
 export const ACCESS_TOKEN_COOKIE = "gb_access_token";
 export const REFRESH_TOKEN_COOKIE = "gb_refresh_token";
 export const BCRYPT_SALT_ROUNDS = 12;
+export const MIN_PASSWORD_LENGTH = 6;
+export const MAX_ACTIVE_REFRESH_TOKENS = 5;

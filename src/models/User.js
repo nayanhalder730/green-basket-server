@@ -4,6 +4,7 @@ import {
   ALL_USER_ROLES,
   AUTH_PROVIDERS,
   BCRYPT_SALT_ROUNDS,
+  MIN_PASSWORD_LENGTH,
   USER_ROLES,
 } from "../utils/constants.js";
 
@@ -135,8 +136,13 @@ userSchema.pre("validate", function () {
  * Hash a plaintext password using bcryptjs.
  */
 userSchema.statics.hashPassword = async function (plainPassword) {
-  if (typeof plainPassword !== "string" || plainPassword.length < 8) {
-    throw new Error("Password must be at least 8 characters long.");
+  if (
+    typeof plainPassword !== "string" ||
+    plainPassword.length < MIN_PASSWORD_LENGTH
+  ) {
+    throw new Error(
+      `Password must be at least ${MIN_PASSWORD_LENGTH} characters long.`
+    );
   }
 
   return bcrypt.hash(plainPassword, BCRYPT_SALT_ROUNDS);
