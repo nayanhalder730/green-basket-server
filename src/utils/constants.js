@@ -1,0 +1,23 @@
+export const USER_ROLES = Object.freeze({
+  ADMIN: "admin",
+  STORE_MANAGER: "store_manager",
+  CUSTOMER: "customer",
+});
+
+export const ALL_USER_ROLES = Object.freeze(Object.values(USER_ROLES));
+
+// Public registration permits customer and store_manager; admin can never be self-assigned.
+export const PUBLIC_REGISTER_ROLES = Object.freeze([
+  USER_ROLES.CUSTOMER,
+  USER_ROLES.STORE_MANAGER,
+]);
+
+export const AUTH_PROVIDERS = Object.freeze({
+  LOCAL: "local",
+  GOOGLE: "google",
+  BOTH: "both",
+});
+
+export const ACCESS_TOKEN_COOKIE = "gb_access_token";
+export const REFRESH_TOKEN_COOKIE = "gb_refresh_token";
+export const BCRYPT_SALT_ROUNDS = 12;

@@ -1,10 +1,8 @@
 {
   "dependencies": {
-    "@better-auth/mongo-adapter": "^1.7.30",
     "@google/generative-ai": "^0.24.1",
     "axios": "^1.22.0",
     "bcryptjs": "^3.0.3",
-    "better-auth": "^1.7.30",
     "cookie-parser": "^1.4.7",
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",
@@ -16,14 +14,16 @@
   "name": "green-basket-server",
   "version": "1.0.0",
   "description": "",
-  "main": "index.js",
+  "main": "src/server.js",
   "scripts": {
+    "dev": "nodemon src/server.js",
+    "start": "node src/server.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "type": "commonjs",
+  "type": "module",
   "devDependencies": {
     "nodemon": "^3.1.14"
   }
