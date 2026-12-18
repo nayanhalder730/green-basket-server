@@ -1,6 +1,8 @@
 import { Router } from "express";
 import {
   getMe,
+  googleAuthCallback,
+  googleAuthStart,
   login,
   logout,
   refresh,
@@ -29,10 +31,18 @@ const refreshLimiter = createRateLimiter({
   message: "Too many session refresh attempts. Please try again later.",
 });
 
+const googleAuthLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: "Too many Google authentication attempts. Please try again later.",
+});
+
 router.post("/register", registerLimiter, register);
 router.post("/login", loginLimiter, login);
 router.post("/refresh", refreshLimiter, refresh);
 router.post("/logout", logout);
 router.get("/me", authenticate, getMe);
+router.get("/google", googleAuthLimiter, googleAuthStart);
+router.get("/google/callback", googleAuthLimiter, googleAuthCallback);
 
 export default router;

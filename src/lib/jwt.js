@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import jwt from "jsonwebtoken";
 import {
   ACCESS_TOKEN_COOKIE,
+  OAUTH_STATE_COOKIE,
   REFRESH_TOKEN_COOKIE,
 } from "../utils/constants.js";
 
@@ -218,4 +219,40 @@ export function clearAuthCookies(res) {
     REFRESH_TOKEN_COOKIE,
     buildCookieOptions({ path: "/api/auth" })
   );
+}
+
+function buildOAuthStateCookieOptions(maxAge) {
+  const isProduction = process.env.NODE_ENV === "production";
+
+  const options = {
+    httpOnly: true,
+    secure: isProduction,
+    // Lax allows top-level GET OAuth callback redirects from Google while preventing CSRF.
+    sameSite: "lax",
+    path: "/api/auth/google",
+  };
+
+  if (typeof maxAge === "number") {
+    options.maxAge = maxAge;
+  }
+
+  return options;
+}
+
+/**
+ * Store short-lived CSRF state token for Google OAuth authorization flow.
+ */
+export function setOAuthStateCookie(res, state) {
+  res.cookie(
+    OAUTH_STATE_COOKIE,
+    state,
+    buildOAuthStateCookieOptions(10 * 60 * 1000)
+  );
+}
+
+/**
+ * Clear the Google OAuth CSRF state cookie using matching options.
+ */
+export function clearOAuthStateCookie(res) {
+  res.clearCookie(OAUTH_STATE_COOKIE, buildOAuthStateCookieOptions());
 }
