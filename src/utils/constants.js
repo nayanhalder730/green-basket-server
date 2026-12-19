@@ -6,11 +6,9 @@ export const USER_ROLES = Object.freeze({
 
 export const ALL_USER_ROLES = Object.freeze(Object.values(USER_ROLES));
 
-// Public registration permits customer and store_manager; admin can never be self-assigned.
-export const PUBLIC_REGISTER_ROLES = Object.freeze([
-  USER_ROLES.CUSTOMER,
-  USER_ROLES.STORE_MANAGER,
-]);
+// Public registration is customer-only. Store managers and admins are created
+// exclusively by an authenticated admin process (future Admin Dashboard).
+export const PUBLIC_REGISTER_ROLES = Object.freeze([USER_ROLES.CUSTOMER]);
 
 export const AUTH_PROVIDERS = Object.freeze({
   LOCAL: "local",

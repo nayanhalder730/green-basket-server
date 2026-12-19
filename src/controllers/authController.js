@@ -113,7 +113,8 @@ function isConstantTimeEqual(a, b) {
 
 /**
  * POST /api/auth/register
- * Register a new customer or store_manager account without auto-login.
+ * Register a customer account without auto-login. Privileged roles are never
+ * accepted from the public registration endpoint.
  */
 export async function register(req, res, next) {
   try {
@@ -137,16 +138,25 @@ export async function register(req, res, next) {
         ? USER_ROLES.CUSTOMER
         : String(role).trim();
 
-    if (requestedRole === USER_ROLES.ADMIN) {
-      throw new ApiError(403, "Admin registration is not allowed.");
+    if (
+      requestedRole === USER_ROLES.ADMIN ||
+      requestedRole === USER_ROLES.STORE_MANAGER
+    ) {
+      throw new ApiError(
+        403,
+        "Public registration cannot create privileged accounts."
+      );
     }
 
     if (!PUBLIC_REGISTER_ROLES.includes(requestedRole)) {
       throw new ApiError(
         400,
-        "Invalid role. Allowed registration roles are customer and store_manager."
+        "Invalid role. Only customer accounts can be registered publicly."
       );
     }
+
+    // Defense in depth: the client never decides the role of a new account.
+    const assignedRole = USER_ROLES.CUSTOMER;
 
     const normalizedEmail = email.trim().toLowerCase();
     const existingUser = await User.findOne({ email: normalizedEmail });
@@ -157,7 +167,7 @@ export async function register(req, res, next) {
     const user = new User({
       name: name.trim(),
       email: normalizedEmail,
-      role: requestedRole,
+      role: assignedRole,
       authProvider: AUTH_PROVIDERS.LOCAL,
     });
 
