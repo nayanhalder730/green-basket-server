@@ -19,10 +19,12 @@ import {
 import {
   AUTH_PROVIDERS,
   MAX_ACTIVE_REFRESH_TOKENS,
+  MAX_RECENT_REFRESH_ROTATIONS,
   MIN_PASSWORD_LENGTH,
   OAUTH_STATE_COOKIE,
   PUBLIC_REGISTER_ROLES,
   REFRESH_TOKEN_COOKIE,
+  REFRESH_TOKEN_REUSE_GRACE_MS,
   USER_ROLES,
 } from "../utils/constants.js";
 
@@ -251,7 +253,13 @@ export async function login(req, res, next) {
 
 /**
  * POST /api/auth/refresh
- * Verify refresh token cookie, rotate refresh token atomically, and issue new cookies.
+ * Verify the refresh token cookie, rotate it with one atomic document update,
+ * and issue a new HTTP-only token pair.
+ *
+ * Rotation is single-use. A duplicate request that arrives while the winning
+ * request's rotation is still fresh (for example two tabs refreshing at the
+ * same moment) is answered without minting tokens and without revoking
+ * anything, so concurrent requests can no longer invalidate each other.
  */
 export async function refresh(req, res, next) {
   try {
@@ -271,41 +279,50 @@ export async function refresh(req, res, next) {
       );
     }
 
-    const user = await User.findById(decoded.sub).select("+refreshTokens");
+    const user = await User.findById(decoded.sub).select(
+      "+refreshTokens +recentRefreshRotations"
+    );
     if (!user) {
       clearAuthCookies(res);
       throw new ApiError(401, "Unauthorized: user account no longer exists.");
     }
 
     if (!user.isActive) {
-      user.refreshTokens = [];
-      await user.save();
+      await User.updateOne(
+        { _id: user._id },
+        { $set: { refreshTokens: [], recentRefreshRotations: [] } }
+      );
       clearAuthCookies(res);
       throw new ApiError(403, "Forbidden: account is deactivated.");
     }
 
     const incomingHash = hashRefreshToken(rawRefreshToken.trim());
     const now = new Date();
-    const matchingEntry = (user.refreshTokens || []).find(
-      (entry) =>
-        entry.tokenHash === incomingHash && new Date(entry.expiresAt) > now
-    );
+    const graceCutoff = new Date(now.getTime() - REFRESH_TOKEN_REUSE_GRACE_MS);
 
-    if (!matchingEntry) {
-      // Token reuse/replay or expired record: revoke all stored sessions for safety.
-      await User.updateOne(
-        { _id: user._id },
-        { $set: { refreshTokens: [] } }
-      );
-      clearAuthCookies(res);
-      throw new ApiError(
-        401,
-        "Unauthorized: refresh token is invalid or has been revoked."
-      );
-    }
+    const newAccessToken = signAccessToken(user);
+    const newRefreshToken = signRefreshToken(user);
+    const newEntry = {
+      tokenHash: hashRefreshToken(newRefreshToken),
+      expiresAt: getRefreshTokenExpiryDate(),
+      createdAt: new Date(),
+    };
 
-    // Atomically consume the incoming refresh token so concurrent requests cannot double-rotate it.
-    const consumedUser = await User.findOneAndUpdate(
+    // One atomic update performs the whole rotation:
+    //  - the predicate only matches while the incoming hash is still an active
+    //    token, so exactly one concurrent request can consume it;
+    //  - an aggregation pipeline rewrites both arrays (drop the consumed token
+    //    and any expired token hashes, append the new hash, keep the newest
+    //    entries; prune expired rotation grace records, append this rotation,
+    //    keep the newest records). $pull and $push cannot target the same
+    //    array path in a single update, and a read-modify-write would lose
+    //    concurrent rotations, so the pipeline is what keeps this atomic;
+    //  - the consumed hash is recorded with its replacement in the bounded
+    //    recentRefreshRotations list so a delayed duplicate from any device can
+    //    be classified instead of treated as a replay.
+    // Pipeline updates require MongoDB 4.2+ and Mongoose's updatePipeline
+    // option (Mongoose 9 refuses array updates without it).
+    const rotatedUser = await User.findOneAndUpdate(
       {
         _id: user._id,
         isActive: true,
@@ -316,46 +333,138 @@ export async function refresh(req, res, next) {
           },
         },
       },
-      {
-        $pull: { refreshTokens: { tokenHash: incomingHash } },
-      },
-      { new: true }
-    ).select("+refreshTokens");
+      [
+        {
+          $set: {
+            refreshTokens: {
+              $slice: [
+                {
+                  $concatArrays: [
+                    {
+                      $filter: {
+                        input: { $ifNull: ["$refreshTokens", []] },
+                        as: "token",
+                        cond: {
+                          $and: [
+                            { $ne: ["$$token.tokenHash", incomingHash] },
+                            { $gt: ["$$token.expiresAt", now] },
+                          ],
+                        },
+                      },
+                    },
+                    [newEntry],
+                  ],
+                },
+                -MAX_ACTIVE_REFRESH_TOKENS,
+              ],
+            },
+            recentRefreshRotations: {
+              $slice: [
+                {
+                  $concatArrays: [
+                    {
+                      $filter: {
+                        input: { $ifNull: ["$recentRefreshRotations", []] },
+                        as: "rotation",
+                        cond: { $gt: ["$$rotation.rotatedAt", graceCutoff] },
+                      },
+                    },
+                    [
+                      {
+                        tokenHash: incomingHash,
+                        replacedByTokenHash: newEntry.tokenHash,
+                        rotatedAt: now,
+                      },
+                    ],
+                  ],
+                },
+                -MAX_RECENT_REFRESH_ROTATIONS,
+              ],
+            },
+          },
+        },
+      ],
+      { returnDocument: "after", updatePipeline: true }
+    ).select("+refreshTokens +recentRefreshRotations");
 
-    if (!consumedUser) {
-      clearAuthCookies(res);
+    if (rotatedUser) {
+      setAuthCookies(res, {
+        accessToken: newAccessToken,
+        refreshToken: newRefreshToken,
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "Session refreshed successfully.",
+        data: {
+          user: rotatedUser.toPublicJSON(),
+        },
+      });
+    }
+
+    // This request lost the race, or the token is expired, unknown or replayed.
+    // Re-read the authoritative state: the winner may have rotated the token a
+    // moment ago and already stored the new cookie pair.
+    const latestUser = await User.findById(user._id).select(
+      "+refreshTokens +recentRefreshRotations"
+    );
+    const recentRotations = latestUser?.recentRefreshRotations || [];
+    const matchingRotation = recentRotations.find(
+      (rotation) => rotation.tokenHash === incomingHash
+    );
+    // Measure the rotation age at re-read time. A losing request can capture
+    // its own `now` before the winner's rotation timestamp; comparing those
+    // would yield a small negative age and misclassify a benign duplicate.
+    const evaluatedAt = new Date();
+    const rotationAgeMs = matchingRotation
+      ? Math.abs(
+          evaluatedAt.getTime() - new Date(matchingRotation.rotatedAt).getTime()
+        )
+      : Number.POSITIVE_INFINITY;
+    const isRecentRotation =
+      Boolean(matchingRotation) &&
+      rotationAgeMs <= REFRESH_TOKEN_REUSE_GRACE_MS;
+
+    if (isRecentRotation) {
+      const replacementIsActive = (latestUser.refreshTokens || []).some(
+        (entry) =>
+          entry.tokenHash === matchingRotation.replacedByTokenHash &&
+          new Date(entry.expiresAt) > evaluatedAt
+      );
+
+      if (replacementIsActive) {
+        // Benign duplicate: the winning request already issued the cookie pair
+        // and owns it. Never mint another token, revoke sessions or clear
+        // cookies here.
+        return res.status(200).json({
+          success: true,
+          message: "Session already refreshed by a concurrent request.",
+          data: {
+            user: latestUser.toPublicJSON(),
+          },
+        });
+      }
+
+      // The rotation is recent but its session has already ended (logout or a
+      // later rotation). There is nothing to issue and nothing to revoke, and
+      // clearing cookies could destroy a different, still-valid session.
       throw new ApiError(
-        409,
-        "Session refresh conflict. Please try again or log in."
+        401,
+        "Unauthorized: refresh token is invalid or has been revoked."
       );
     }
 
-    const newAccessToken = signAccessToken(consumedUser);
-    const newRefreshToken = signRefreshToken(consumedUser);
-    const newEntry = {
-      tokenHash: hashRefreshToken(newRefreshToken),
-      expiresAt: getRefreshTokenExpiryDate(),
-      createdAt: new Date(),
-    };
-
-    consumedUser.refreshTokens = buildActiveTokenList(
-      consumedUser.refreshTokens,
-      newEntry
+    // Genuine replay of an old token (outside the grace window), an expired
+    // record or an unknown hash: revoke every stored session for safety.
+    await User.updateOne(
+      { _id: user._id },
+      { $set: { refreshTokens: [], recentRefreshRotations: [] } }
     );
-    await consumedUser.save();
-
-    setAuthCookies(res, {
-      accessToken: newAccessToken,
-      refreshToken: newRefreshToken,
-    });
-
-    return res.status(200).json({
-      success: true,
-      message: "Session refreshed successfully.",
-      data: {
-        user: consumedUser.toPublicJSON(),
-      },
-    });
+    clearAuthCookies(res);
+    throw new ApiError(
+      401,
+      "Unauthorized: refresh token is invalid or has been revoked."
+    );
   } catch (error) {
     return next(error);
   }

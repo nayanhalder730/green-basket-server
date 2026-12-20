@@ -26,9 +26,32 @@ const refreshTokenSchema = new mongoose.Schema(
   { _id: false }
 );
 
+// Bounded record of recent refresh-token rotations. Each entry lets the
+// refresh endpoint tell a benign delayed duplicate apart from a genuine replay
+// attack without storing the raw token anywhere. Entries are pruned by age
+// (REFRESH_TOKEN_REUSE_GRACE_MS) and capped in number on every rotation.
+const rotatedRefreshTokenSchema = new mongoose.Schema(
+  {
+    tokenHash: {
+      type: String,
+      required: true,
+    },
+    replacedByTokenHash: {
+      type: String,
+      required: true,
+    },
+    rotatedAt: {
+      type: Date,
+      required: true,
+    },
+  },
+  { _id: false }
+);
+
 function sanitizeUserTransform(_doc, ret) {
   delete ret.passwordHash;
   delete ret.refreshTokens;
+  delete ret.recentRefreshRotations;
   delete ret.__v;
   return ret;
 }
@@ -92,6 +115,11 @@ const userSchema = new mongoose.Schema(
     },
     refreshTokens: {
       type: [refreshTokenSchema],
+      default: [],
+      select: false,
+    },
+    recentRefreshRotations: {
+      type: [rotatedRefreshTokenSchema],
       default: [],
       select: false,
     },
