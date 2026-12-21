@@ -1,0 +1,894 @@
+import crypto from "node:crypto";
+import mongoose from "mongoose";
+import Cart from "../models/Cart.js";
+import Order, {
+  ORDER_STATUSES,
+  PAYMENT_METHODS,
+  PAYMENT_STATUSES,
+} from "../models/Order.js";
+import Product from "../models/Product.js";
+import Store from "../models/Store.js";
+import ApiError from "../utils/ApiError.js";
+import { getDeliveryFee } from "../config/orderConfig.js";
+
+const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
+const PHONE_PATTERN = /^\+?[0-9][0-9\s\-()]{6,19}$/;
+
+const CREATE_ORDER_FIELDS = Object.freeze(["paymentMethod", "deliveryInfo"]);
+const DELIVERY_INFO_FIELDS = Object.freeze(["name", "phone", "address"]);
+const LIST_QUERY_FIELDS = Object.freeze(["page", "limit"]);
+
+const DEFAULT_PAGE = 1;
+const DEFAULT_PAGE_LIMIT = 10;
+const MAX_PAGE_LIMIT = 50;
+const MAX_ORDER_NUMBER_ATTEMPTS = 5;
+
+// ---------------------------------------------------------------------------
+// Validation and utility helpers
+// ---------------------------------------------------------------------------
+
+function getBody(req) {
+  const body = req.body;
+  return body && typeof body === "object" && !Array.isArray(body) ? body : {};
+}
+
+function getQuery(req) {
+  const query = req.query;
+  return query && typeof query === "object" && !Array.isArray(query)
+    ? query
+    : {};
+}
+
+function isValidObjectId(value) {
+  return (
+    typeof value === "string" &&
+    OBJECT_ID_PATTERN.test(value) &&
+    mongoose.isValidObjectId(value)
+  );
+}
+
+function requireObjectId(value, fieldName) {
+  if (!isValidObjectId(value)) {
+    throw new ApiError(400, `Invalid or missing ${fieldName}.`);
+  }
+  return String(value);
+}
+
+/**
+ * Resolve the authenticated customer's id strictly from the authenticated
+ * request context. No customer id from params, query, or body is ever trusted.
+ */
+function requireCustomerId(req) {
+  const userId = req.user?.id;
+  if (!isValidObjectId(userId)) {
+    throw new ApiError(401, "Unauthorized: authentication required.");
+  }
+  return String(userId);
+}
+
+function isPositiveInteger(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function toMinorUnits(value) {
+  return Math.round(value * 100);
+}
+
+function fromMinorUnits(value) {
+  return value / 100;
+}
+
+function assertAllowedFields(object, allowedFields, messagePrefix) {
+  const unexpectedFields = Object.keys(object).filter(
+    (field) => !allowedFields.includes(field)
+  );
+
+  if (unexpectedFields.length > 0) {
+    throw new ApiError(
+      400,
+      `${messagePrefix}: ${unexpectedFields.join(", ")}.`
+    );
+  }
+}
+
+function assertAllowedBodyFields(body) {
+  assertAllowedFields(
+    body,
+    CREATE_ORDER_FIELDS,
+    "Unexpected field(s) in order request"
+  );
+}
+
+function validatePaymentMethod(value) {
+  if (value === undefined || value === null || value === "") {
+    throw new ApiError(400, "paymentMethod is required.");
+  }
+
+  if (value !== PAYMENT_METHODS.COD) {
+    throw new ApiError(
+      400,
+      'Only cash on delivery ("cod") is currently supported.'
+    );
+  }
+
+  return PAYMENT_METHODS.COD;
+}
+
+function validateDeliveryInfo(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new ApiError(
+      400,
+      "deliveryInfo must be an object with name, phone, and address."
+    );
+  }
+
+  assertAllowedFields(
+    value,
+    DELIVERY_INFO_FIELDS,
+    "Unexpected field(s) in deliveryInfo"
+  );
+
+  const name = typeof value.name === "string" ? value.name.trim() : "";
+  if (name.length < 2 || name.length > 80) {
+    throw new ApiError(
+      400,
+      "deliveryInfo.name must be between 2 and 80 characters."
+    );
+  }
+
+  const phone = typeof value.phone === "string" ? value.phone.trim() : "";
+  if (
+    phone.length === 0 ||
+    phone.length > 20 ||
+    !PHONE_PATTERN.test(phone)
+  ) {
+    throw new ApiError(
+      400,
+      "Please provide a valid delivery contact number."
+    );
+  }
+
+  const address = typeof value.address === "string" ? value.address.trim() : "";
+  if (address.length < 5 || address.length > 300) {
+    throw new ApiError(
+      400,
+      "deliveryInfo.address must be between 5 and 300 characters."
+    );
+  }
+
+  return { name, phone, address };
+}
+
+function parsePagination(query) {
+  const unexpected = Object.keys(query).filter(
+    (key) => !LIST_QUERY_FIELDS.includes(key)
+  );
+  if (unexpected.length > 0) {
+    throw new ApiError(
+      400,
+      `Unexpected query parameter(s) in order request: ${unexpected.join(", ")}.`
+    );
+  }
+
+  function parsePositiveInteger(rawValue, fieldName, fallback) {
+    if (rawValue === undefined) return fallback;
+    if (typeof rawValue !== "string" || !/^[1-9]\d*$/.test(rawValue)) {
+      throw new ApiError(400, `${fieldName} must be a positive integer.`);
+    }
+    const value = Number(rawValue);
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw new ApiError(400, `${fieldName} must be a positive integer.`);
+    }
+    return value;
+  }
+
+  const page = parsePositiveInteger(query.page, "page", DEFAULT_PAGE);
+  const limit = parsePositiveInteger(query.limit, "limit", DEFAULT_PAGE_LIMIT);
+
+  if (limit > MAX_PAGE_LIMIT) {
+    throw new ApiError(400, `limit cannot exceed ${MAX_PAGE_LIMIT}.`);
+  }
+
+  return { page, limit };
+}
+
+function isDuplicateOrderNumberError(error) {
+  return (
+    error?.code === 11000 &&
+    (error.keyPattern?.orderNumber === 1 ||
+      error.keyValue?.orderNumber !== undefined ||
+      /orderNumber/i.test(String(error.message || "")))
+  );
+}
+
+/**
+ * Map Mongoose/driver errors to safe API errors so internal details are never
+ * exposed to clients.
+ */
+function mapOrderError(error) {
+  if (error instanceof ApiError) {
+    return error;
+  }
+
+  if (error?.name === "ValidationError") {
+    const firstError = Object.values(error.errors || {})[0];
+
+    if (
+      !firstError ||
+      firstError.kind === "CastError" ||
+      firstError.name === "CastError"
+    ) {
+      return new ApiError(400, "Please provide valid order details.");
+    }
+
+    return new ApiError(
+      400,
+      firstError.message || "Please provide valid order details."
+    );
+  }
+
+  if (error?.name === "CastError") {
+    return new ApiError(400, "Invalid order identifier or field value.");
+  }
+
+  if (error?.name === "VersionError") {
+    return new ApiError(
+      409,
+      "Order was modified by another request. Please try again."
+    );
+  }
+
+  if (error?.code === 11000) {
+    return new ApiError(409, "Order conflict. Please try again.");
+  }
+
+  const wrapped = new ApiError(500, "Unable to complete the order request.");
+  wrapped.cause = error;
+  return wrapped;
+}
+
+// ---------------------------------------------------------------------------
+// Order assembly helpers (trusted server-side data only)
+// ---------------------------------------------------------------------------
+
+function generateOrderNumber(now = new Date()) {
+  const datePart = now.toISOString().slice(0, 10).replace(/-/g, "");
+  const randomPart = crypto.randomBytes(4).toString("hex").toUpperCase();
+  return `GB-${datePart}-${randomPart}`;
+}
+
+function serializeStoreSummary(store) {
+  if (!store) return null;
+
+  return {
+    id: String(store._id),
+    name: store.name,
+    slug: store.slug,
+    logo: store.logo ?? null,
+    isActive: store.isActive,
+  };
+}
+
+function serializeOrderForResponse(order, store) {
+  return {
+    ...order.toPublicJSON(),
+    store: serializeStoreSummary(store),
+  };
+}
+
+function buildOrderSummary(order, store) {
+  const data = order.toPublicJSON();
+  const itemCount = data.items.reduce(
+    (total, item) =>
+      total + (Number.isSafeInteger(item.quantity) ? item.quantity : 0),
+    0
+  );
+
+  return {
+    id: data.id,
+    orderNumber: data.orderNumber,
+    storeId: data.storeId,
+    storeName: store?.name ?? null,
+    status: data.status,
+    paymentMethod: data.paymentMethod,
+    paymentStatus: data.paymentStatus,
+    totalAmount: data.totalAmount,
+    itemCount,
+    createdAt: data.createdAt,
+    updatedAt: data.updatedAt,
+  };
+}
+
+function validateCartForOrder(cart) {
+  const rawItems = Array.isArray(cart?.items) ? cart.items : [];
+
+  if (rawItems.length === 0) {
+    throw new ApiError(
+      409,
+      "Your cart is empty. Add items to your cart before placing an order."
+    );
+  }
+
+  const storeId = cart?.storeId ? String(cart.storeId) : "";
+  if (!isValidObjectId(storeId)) {
+    throw new ApiError(
+      409,
+      "Your cart is missing a valid store. Please clear your cart and try again."
+    );
+  }
+
+  const seenProductIds = new Set();
+  const items = rawItems.map((item) => {
+    const productId = item?.productId ? String(item.productId) : "";
+
+    if (!isValidObjectId(productId)) {
+      throw new ApiError(
+        409,
+        "Your cart contains an invalid product reference. Please clear your cart and try again."
+      );
+    }
+
+    if (seenProductIds.has(productId)) {
+      throw new ApiError(
+        409,
+        "Your cart contains duplicate products. Please refresh your cart and try again."
+      );
+    }
+    seenProductIds.add(productId);
+
+    if (!isPositiveInteger(item.quantity)) {
+      throw new ApiError(
+        409,
+        "Your cart contains an invalid item quantity. Please update or clear your cart and try again."
+      );
+    }
+
+    return { productId, quantity: item.quantity };
+  });
+
+  return { storeId, items };
+}
+
+function buildOrderSnapshot({ cartItems, productsById, storeId }) {
+  const items = [];
+  let subtotalMinor = 0;
+  let discountMinor = 0;
+
+  for (const cartItem of cartItems) {
+    const product = productsById.get(cartItem.productId);
+
+    if (!product) {
+      throw new ApiError(
+        409,
+        "A product in your cart is no longer available. Please update your cart and try again."
+      );
+    }
+
+    if (!product.isActive) {
+      throw new ApiError(
+        409,
+        `Product "${product.name}" is no longer available.`
+      );
+    }
+
+    if (!product.storeId || String(product.storeId) !== storeId) {
+      throw new ApiError(
+        409,
+        `Product "${product.name}" is no longer available from this cart's store.`
+      );
+    }
+
+    const rawOriginalPrice = product.price;
+    const rawEffectivePrice =
+      product.discountPrice !== null && product.discountPrice !== undefined
+        ? product.discountPrice
+        : product.price;
+
+    if (
+      typeof rawOriginalPrice !== "number" ||
+      !Number.isFinite(rawOriginalPrice) ||
+      typeof rawEffectivePrice !== "number" ||
+      !Number.isFinite(rawEffectivePrice)
+    ) {
+      throw new ApiError(
+        409,
+        `Product "${product.name}" has invalid pricing.`
+      );
+    }
+
+    const originalUnitMinor = toMinorUnits(rawOriginalPrice);
+    const effectiveUnitMinor = toMinorUnits(rawEffectivePrice);
+
+    if (
+      originalUnitMinor <= 0 ||
+      effectiveUnitMinor <= 0 ||
+      effectiveUnitMinor > originalUnitMinor
+    ) {
+      throw new ApiError(
+        409,
+        `Product "${product.name}" has invalid pricing.`
+      );
+    }
+
+    const quantity = cartItem.quantity;
+    const stock = product.stock;
+
+    if (!Number.isSafeInteger(stock) || stock < quantity) {
+      const availableStock =
+        Number.isSafeInteger(stock) && stock > 0 ? stock : 0;
+      throw new ApiError(
+        409,
+        `Insufficient stock for "${product.name}". Only ${availableStock} available.`
+      );
+    }
+
+    const discountPerUnitMinor = originalUnitMinor - effectiveUnitMinor;
+    const lineOriginalMinor = originalUnitMinor * quantity;
+    const lineDiscountMinor = discountPerUnitMinor * quantity;
+    const lineSubtotalMinor = effectiveUnitMinor * quantity;
+
+    if (
+      !Number.isSafeInteger(lineOriginalMinor) ||
+      !Number.isSafeInteger(lineDiscountMinor) ||
+      !Number.isSafeInteger(lineSubtotalMinor)
+    ) {
+      throw new ApiError(
+        409,
+        `Product "${product.name}" has an invalid order amount.`
+      );
+    }
+
+    subtotalMinor += lineOriginalMinor;
+    discountMinor += lineDiscountMinor;
+
+    const image =
+      Array.isArray(product.images) && product.images.length > 0
+        ? String(product.images[0])
+        : null;
+
+    items.push({
+      productId: product._id,
+      name: product.name,
+      image,
+      unit: product.unit,
+      quantity,
+      originalPrice: fromMinorUnits(originalUnitMinor),
+      effectiveUnitPrice: fromMinorUnits(effectiveUnitMinor),
+      discountPerUnit: fromMinorUnits(discountPerUnitMinor),
+      discountAmount: fromMinorUnits(lineDiscountMinor),
+      lineSubtotal: fromMinorUnits(lineSubtotalMinor),
+    });
+  }
+
+  if (!Number.isSafeInteger(subtotalMinor) || !Number.isSafeInteger(discountMinor)) {
+    throw new ApiError(409, "Order amounts are too large to process.");
+  }
+
+  const deliveryFee = getDeliveryFee();
+  const deliveryFeeMinor = toMinorUnits(deliveryFee);
+  const totalMinor = subtotalMinor - discountMinor + deliveryFeeMinor;
+
+  if (!Number.isSafeInteger(totalMinor) || totalMinor < 0) {
+    throw new ApiError(409, "Unable to calculate a valid order total.");
+  }
+
+  return {
+    items,
+    subtotal: fromMinorUnits(subtotalMinor),
+    discountAmount: fromMinorUnits(discountMinor),
+    deliveryFee: fromMinorUnits(deliveryFeeMinor),
+    totalAmount: fromMinorUnits(totalMinor),
+  };
+}
+
+function buildCartSnapshotFilter(cart, customerId) {
+  const items = Array.isArray(cart.items) ? cart.items : [];
+  const filter = {
+    _id: cart._id,
+    userId: customerId,
+    storeId: cart.storeId,
+    items: { $size: items.length },
+  };
+
+  if (items.length > 0) {
+    filter.$and = items.map((item) => ({
+      items: {
+        $elemMatch: {
+          productId: item.productId,
+          quantity: item.quantity,
+        },
+      },
+    }));
+  }
+
+  return filter;
+}
+
+async function restoreDeductedStock(deducted) {
+  for (const entry of deducted) {
+    try {
+      await Product.updateOne(
+        { _id: entry.productId },
+        { $inc: { stock: entry.quantity } }
+      );
+    } catch (error) {
+      console.error(
+        `Failed to restore stock for product ${entry.productId}:`,
+        error?.message || error
+      );
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Customer order endpoints (route-level authenticate + customer guard)
+// ---------------------------------------------------------------------------
+
+/**
+ * POST /api/orders
+ * Place a Cash on Delivery order from the authenticated customer's cart.
+ * Prices, discounts, delivery fee, and totals are recalculated from MongoDB.
+ */
+export async function createOrder(req, res, next) {
+  try {
+    const customerId = requireCustomerId(req);
+    const body = getBody(req);
+
+    assertAllowedBodyFields(body);
+    const paymentMethod = validatePaymentMethod(body.paymentMethod);
+    const deliveryInfo = validateDeliveryInfo(body.deliveryInfo);
+
+    const cart = await Cart.findOne({ userId: customerId });
+    const { storeId, items: cartItems } = validateCartForOrder(cart);
+
+    const store = await Store.findById(storeId);
+    if (!store || !store.isActive) {
+      throw new ApiError(
+        409,
+        "The store for this cart is currently unavailable."
+      );
+    }
+
+    const productIds = cartItems.map((item) => item.productId);
+    const products = await Product.find({ _id: { $in: productIds } });
+    const productsById = new Map(
+      (products || []).map((product) => [String(product._id), product])
+    );
+
+    const orderDraft = buildOrderSnapshot({
+      cartItems,
+      productsById,
+      storeId,
+    });
+
+    const deducted = [];
+    let order = null;
+
+    try {
+      // Reserve stock with guarded atomic decrements so stock can never go
+      // negative even when several checkouts race for the same product.
+      for (const item of orderDraft.items) {
+        const updatedProduct = await Product.findOneAndUpdate(
+          {
+            _id: item.productId,
+            isActive: true,
+            storeId,
+            stock: { $gte: item.quantity },
+          },
+          { $inc: { stock: -item.quantity } },
+          { new: true }
+        );
+
+        if (!updatedProduct) {
+          throw new ApiError(
+            409,
+            `Product "${item.name}" is no longer available in the requested quantity. Please review your cart and try again.`
+          );
+        }
+
+        deducted.push({
+          productId: item.productId,
+          quantity: item.quantity,
+        });
+      }
+
+      let lastCreateError = null;
+      for (
+        let attempt = 0;
+        attempt < MAX_ORDER_NUMBER_ATTEMPTS;
+        attempt += 1
+      ) {
+        try {
+          order = await Order.create({
+            orderNumber: generateOrderNumber(),
+            customerId,
+            storeId,
+            items: orderDraft.items,
+            deliveryInfo,
+            subtotal: orderDraft.subtotal,
+            discountAmount: orderDraft.discountAmount,
+            deliveryFee: orderDraft.deliveryFee,
+            totalAmount: orderDraft.totalAmount,
+            paymentMethod,
+            paymentStatus: PAYMENT_STATUSES.UNPAID,
+            transactionId: null,
+            paidAt: null,
+            status: ORDER_STATUSES.PENDING,
+            statusHistory: [
+              {
+                status: ORDER_STATUSES.PENDING,
+                changedAt: new Date(),
+                note: "Order placed. Cash on delivery.",
+              },
+            ],
+          });
+          lastCreateError = null;
+          break;
+        } catch (error) {
+          lastCreateError = error;
+          if (isDuplicateOrderNumberError(error)) {
+            continue;
+          }
+          throw error;
+        }
+      }
+
+      if (!order) {
+        throw lastCreateError || new Error("Unable to create order.");
+      }
+
+      // Clear the cart only after the order and stock changes succeeded, and
+      // only if the cart still matches the exact snapshot ordered. A changed
+      // cart is never silently emptied.
+      const clearedCart = await Cart.findOneAndUpdate(
+        buildCartSnapshotFilter(cart, customerId),
+        { $set: { storeId: null, items: [] } },
+        { new: true }
+      );
+
+      if (!clearedCart) {
+        throw new ApiError(
+          409,
+          "Your cart changed while the order was being placed. Please review your cart and try again."
+        );
+      }
+    } catch (error) {
+      // Compensate in reverse dependency order: remove the order if it was
+      // created, then restore every stock quantity that was deducted.
+      if (order) {
+        try {
+          await Order.deleteOne({ _id: order._id, customerId });
+        } catch (rollbackError) {
+          console.error(
+            "Failed to roll back order after checkout failure:",
+            rollbackError?.message || rollbackError
+          );
+        }
+      }
+      await restoreDeductedStock(deducted);
+      throw error;
+    }
+
+    return res.status(201).json({
+      success: true,
+      message: "Order placed successfully.",
+      data: {
+        order: serializeOrderForResponse(order, store),
+      },
+    });
+  } catch (error) {
+    return next(mapOrderError(error));
+  }
+}
+
+/**
+ * GET /api/orders/my
+ * Paginated order history for the authenticated customer only.
+ */
+export async function getMyOrders(req, res, next) {
+  try {
+    const customerId = requireCustomerId(req);
+    const { page, limit } = parsePagination(getQuery(req));
+    const skip = (page - 1) * limit;
+    const filter = { customerId };
+
+    const [orders, total] = await Promise.all([
+      Order.find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip(skip)
+        .limit(limit),
+      Order.countDocuments(filter),
+    ]);
+
+    const storeIds = [
+      ...new Set(
+        (orders || [])
+          .map((order) => (order.storeId ? String(order.storeId) : ""))
+          .filter(Boolean)
+      ),
+    ];
+    const stores =
+      storeIds.length > 0
+        ? await Store.find({ _id: { $in: storeIds } })
+        : [];
+    const storesById = new Map(
+      (stores || []).map((store) => [String(store._id), store])
+    );
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        orders: (orders || []).map((order) =>
+          buildOrderSummary(
+            order,
+            storesById.get(String(order.storeId)) ?? null
+          )
+        ),
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: total === 0 ? 0 : Math.ceil(total / limit),
+          hasNextPage: page * limit < total,
+          hasPreviousPage: page > 1,
+        },
+      },
+    });
+  } catch (error) {
+    return next(mapOrderError(error));
+  }
+}
+
+/**
+ * GET /api/orders/my/:id
+ * Full details of one order owned by the authenticated customer.
+ */
+export async function getMyOrderDetails(req, res, next) {
+  try {
+    const customerId = requireCustomerId(req);
+    const orderId = requireObjectId(req.params?.id, "orderId");
+
+    const order = await Order.findOne({ _id: orderId, customerId });
+    if (!order) {
+      throw new ApiError(404, "Order not found.");
+    }
+
+    const store = await Store.findById(String(order.storeId));
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        order: serializeOrderForResponse(order, store),
+      },
+    });
+  } catch (error) {
+    return next(mapOrderError(error));
+  }
+}
+
+/**
+ * POST /api/orders/my/:id/cancel
+ * Cancel the authenticated customer's own pending order and restore reserved
+ * stock exactly once via an atomic pending -> cancelled transition.
+ */
+export async function cancelMyOrder(req, res, next) {
+  try {
+    const customerId = requireCustomerId(req);
+    const orderId = requireObjectId(req.params?.id, "orderId");
+
+    const existingOrder = await Order.findOne({
+      _id: orderId,
+      customerId,
+    });
+    if (!existingOrder) {
+      throw new ApiError(404, "Order not found.");
+    }
+
+    if (existingOrder.status !== ORDER_STATUSES.PENDING) {
+      const readableStatus = String(existingOrder.status).replace(/_/g, " ");
+      throw new ApiError(
+        409,
+        `Order cannot be cancelled because it is ${readableStatus}.`
+      );
+    }
+
+    const store = await Store.findById(String(existingOrder.storeId));
+    const cancelEntry = {
+      status: ORDER_STATUSES.CANCELLED,
+      changedAt: new Date(),
+      note: "Cancelled by customer.",
+    };
+
+    // Only one concurrent request can win this pending -> cancelled transition,
+    // which guarantees stock is restored at most once.
+    const cancelledOrder = await Order.findOneAndUpdate(
+      {
+        _id: orderId,
+        customerId,
+        status: ORDER_STATUSES.PENDING,
+      },
+      {
+        $set: { status: ORDER_STATUSES.CANCELLED },
+        $push: { statusHistory: cancelEntry },
+      },
+      { new: true, runValidators: true }
+    );
+
+    if (!cancelledOrder) {
+      throw new ApiError(
+        409,
+        "Order status changed before it could be cancelled. Please refresh and try again."
+      );
+    }
+
+    const restored = [];
+    try {
+      const items = Array.isArray(cancelledOrder.items)
+        ? cancelledOrder.items
+        : [];
+
+      for (const item of items) {
+        await Product.updateOne(
+          { _id: item.productId },
+          { $inc: { stock: item.quantity } }
+        );
+        restored.push({
+          productId: item.productId,
+          quantity: item.quantity,
+        });
+      }
+    } catch (restoreError) {
+      // Best-effort compensation: undo partial restorations and return the
+      // order to pending so the customer can retry cancellation safely.
+      for (const entry of restored) {
+        try {
+          await Product.updateOne(
+            { _id: entry.productId },
+            { $inc: { stock: -entry.quantity } }
+          );
+        } catch (compensationError) {
+          console.error(
+            `Failed to undo stock restoration for product ${entry.productId}:`,
+            compensationError?.message || compensationError
+          );
+        }
+      }
+
+      try {
+        await Order.updateOne(
+          {
+            _id: orderId,
+            customerId,
+            status: ORDER_STATUSES.CANCELLED,
+          },
+          {
+            $set: { status: ORDER_STATUSES.PENDING },
+            $pull: {
+              statusHistory: {
+                status: ORDER_STATUSES.CANCELLED,
+                changedAt: cancelEntry.changedAt,
+              },
+            },
+          }
+        );
+      } catch (compensationError) {
+        console.error(
+          "Failed to revert order status after stock restoration failure:",
+          compensationError?.message || compensationError
+        );
+      }
+
+      throw restoreError;
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Order cancelled successfully.",
+      data: {
+        order: serializeOrderForResponse(cancelledOrder, store),
+      },
+    });
+  } catch (error) {
+    return next(mapOrderError(error));
+  }
+}
