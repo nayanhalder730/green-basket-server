@@ -9,6 +9,8 @@ import orderRoutes from "./routes/orderRoutes.js";
 import adminOrderRoutes from "./routes/adminOrderRoutes.js";
 import adminDashboardRoutes from "./routes/adminDashboardRoutes.js";
 import adminManagerRoutes from "./routes/adminManagerRoutes.js";
+import paymentRoutes from "./routes/paymentRoutes.js";
+import { stripeWebhook } from "./controllers/paymentController.js";
 
 const app = express();
 
@@ -21,6 +23,13 @@ app.use(
   })
 );
 
+// Stripe requires the exact unparsed body to verify webhook signatures.
+app.post(
+  "/api/payments/webhook",
+  express.raw({ type: "application/json" }),
+  stripeWebhook
+);
+
 app.use(express.json());
 app.use(cookieParser());
 
@@ -29,6 +38,7 @@ app.use("/api/stores", storeRoutes);
 app.use("/api/products", productRoutes);
 app.use("/api/cart", cartRoutes);
 app.use("/api/orders", orderRoutes);
+app.use("/api/payments", paymentRoutes);
 app.use("/api/admin/orders", adminOrderRoutes);
 app.use("/api/admin/dashboard", adminDashboardRoutes);
 app.use("/api/admin/managers", adminManagerRoutes);

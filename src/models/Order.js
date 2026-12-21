@@ -11,9 +11,6 @@ export const ORDER_STATUSES = Object.freeze({
 
 export const ORDER_STATUS_VALUES = Object.freeze(Object.values(ORDER_STATUSES));
 
-// Stripe payments are not processed in this task. "stripe" is reserved in the
-// enum so future online-payment work can extend the stored payment fields
-// without a schema migration.
 export const PAYMENT_METHODS = Object.freeze({
   COD: "cod",
   STRIPE: "stripe",
@@ -286,6 +283,36 @@ const orderSchema = new mongoose.Schema(
       default: null,
       maxlength: [255, "Transaction ID cannot exceed 255 characters."],
     },
+    stripeCheckoutKey: {
+      type: String,
+      default: undefined,
+      maxlength: [64, "Stripe checkout key cannot exceed 64 characters."],
+    },
+    stripeCheckoutSessionId: {
+      type: String,
+      default: null,
+      maxlength: [255, "Stripe Checkout Session ID is too long."],
+    },
+    stripeCartId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+    },
+    currency: {
+      type: String,
+      lowercase: true,
+      trim: true,
+      default: null,
+      match: [/^[a-z]{3}$/, "Currency must be a 3-letter ISO code."],
+    },
+    stripeRefundId: {
+      type: String,
+      default: null,
+      maxlength: [255, "Stripe refund ID is too long."],
+    },
+    refundedAt: {
+      type: Date,
+      default: null,
+    },
     paidAt: {
       type: Date,
       default: null,
@@ -313,6 +340,27 @@ orderSchema.index({ customerId: 1, createdAt: -1 });
 // Store managers will query orders for their assigned store, optionally by
 // status, newest first. The storeId prefix also serves storeId-only queries.
 orderSchema.index({ storeId: 1, status: 1, createdAt: -1 });
+orderSchema.index(
+  { stripeCheckoutKey: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      paymentMethod: PAYMENT_METHODS.STRIPE,
+      paymentStatus: PAYMENT_STATUSES.UNPAID,
+      status: ORDER_STATUSES.PENDING,
+      stripeCheckoutKey: { $type: "string" },
+    },
+  }
+);
+orderSchema.index(
+  { stripeCheckoutSessionId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      stripeCheckoutSessionId: { $type: "string" },
+    },
+  }
+);
 
 function hasCompleteItemSnapshot(item) {
   return (
@@ -455,6 +503,8 @@ orderSchema.methods.toPublicJSON = function () {
     paymentStatus: this.paymentStatus,
     transactionId: this.transactionId ?? null,
     paidAt: this.paidAt ?? null,
+    ...(this.currency ? { currency: this.currency } : {}),
+    ...(this.refundedAt ? { refundedAt: this.refundedAt } : {}),
     status: this.status,
     statusHistory: history.map((entry) => ({
       status: entry.status,
@@ -469,6 +519,10 @@ orderSchema.methods.toPublicJSON = function () {
 orderSchema.set("toJSON", {
   transform(_doc, ret) {
     delete ret.__v;
+    delete ret.stripeCheckoutKey;
+    delete ret.stripeCheckoutSessionId;
+    delete ret.stripeCartId;
+    delete ret.stripeRefundId;
     return ret;
   },
 });

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import mongoose from "mongoose";
+import Stripe from "stripe";
 
 import app from "../src/app.js";
 import Cart from "../src/models/Cart.js";
@@ -16,11 +17,18 @@ import {
   getMyOrders,
 } from "../src/controllers/orderController.js";
 import { signAccessToken } from "../src/lib/jwt.js";
+import { stripeGateway } from "../src/services/stripeService.js";
 
 process.env.JWT_ACCESS_SECRET = "unit-test-access-secret";
 process.env.JWT_ACCESS_EXPIRES_IN = "15m";
 
 const originalDeliveryFee = process.env.DELIVERY_FEE;
+const originalStripeEnvironment = {
+  secretKey: process.env.STRIPE_SECRET_KEY,
+  webhookSecret: process.env.STRIPE_WEBHOOK_SECRET,
+  currency: process.env.STRIPE_CURRENCY,
+  clientUrl: process.env.CLIENT_URL,
+};
 
 const originals = {
   orderFindOne: Order.findOne,
@@ -39,6 +47,7 @@ const originals = {
   storeFind: Store.find,
   userFindById: User.findById,
 };
+const originalStripeGateway = { ...stripeGateway };
 
 test.afterEach(() => {
   Order.findOne = originals.orderFindOne;
@@ -56,11 +65,26 @@ test.afterEach(() => {
   Store.findById = originals.storeFindById;
   Store.find = originals.storeFind;
   User.findById = originals.userFindById;
+  Object.assign(stripeGateway, originalStripeGateway);
 
   if (originalDeliveryFee === undefined) {
     delete process.env.DELIVERY_FEE;
   } else {
     process.env.DELIVERY_FEE = originalDeliveryFee;
+  }
+
+  const stripeEnvironmentEntries = [
+    ["STRIPE_SECRET_KEY", originalStripeEnvironment.secretKey],
+    ["STRIPE_WEBHOOK_SECRET", originalStripeEnvironment.webhookSecret],
+    ["STRIPE_CURRENCY", originalStripeEnvironment.currency],
+    ["CLIENT_URL", originalStripeEnvironment.clientUrl],
+  ];
+  for (const [name, value] of stripeEnvironmentEntries) {
+    if (value === undefined) {
+      delete process.env[name];
+    } else {
+      process.env[name] = value;
+    }
   }
 });
 
@@ -312,6 +336,22 @@ function matchesOrderFilter(doc, filter = {}) {
       if (doc.status !== expected) return false;
       continue;
     }
+    if (
+      [
+        "paymentMethod",
+        "paymentStatus",
+        "stripeCheckoutKey",
+        "stripeCheckoutSessionId",
+        "stripeCartId",
+      ].includes(key)
+    ) {
+      if (expected && typeof expected === "object" && "$ne" in expected) {
+        if (doc[key] === expected.$ne) return false;
+      } else if (String(doc[key] ?? "") !== String(expected ?? "")) {
+        return false;
+      }
+      continue;
+    }
     if (key === "orderNumber") {
       if (doc.orderNumber !== expected) return false;
       continue;
@@ -460,6 +500,20 @@ function installOrderMock(initialOrders = [], options = {}) {
     await doc.validate();
     if (orders.some((order) => order.orderNumber === doc.orderNumber)) {
       throw duplicateKeyError("orderNumber");
+    }
+    if (
+      doc.stripeCheckoutKey &&
+      orders.some(
+        (order) =>
+          order.stripeCheckoutKey === doc.stripeCheckoutKey &&
+          order.paymentMethod === PAYMENT_METHODS.STRIPE &&
+          order.paymentStatus === PAYMENT_STATUSES.UNPAID &&
+          order.status === ORDER_STATUSES.PENDING
+      )
+    ) {
+      const error = duplicateKeyError("stripeCheckoutKey");
+      error.keyPattern = { stripeCheckoutKey: 1 };
+      throw error;
     }
     doc.createdAt = new Date();
     doc.updatedAt = new Date();
@@ -767,6 +821,101 @@ async function setupCheckoutFixture({
   };
 }
 
+function configureStripeTest() {
+  process.env.STRIPE_SECRET_KEY = "sk_test_greenbasket";
+  process.env.STRIPE_WEBHOOK_SECRET = "whsec_greenbasket";
+  process.env.STRIPE_CURRENCY = "usd";
+  process.env.CLIENT_URL = "http://localhost:3000";
+
+  const calls = {
+    createCheckoutSession: [],
+    retrieveCheckoutSession: [],
+    constructWebhookEvent: [],
+    createRefund: [],
+  };
+  const sessions = new Map();
+
+  stripeGateway.createCheckoutSession = async (params, options) => {
+    calls.createCheckoutSession.push({ params, options });
+    const amountTotal = params.line_items.reduce(
+      (total, item) =>
+        total + item.price_data.unit_amount * item.quantity,
+      0
+    );
+    const session = {
+      id: `cs_test_${oid().toHexString()}`,
+      url: "https://checkout.stripe.test/session",
+      status: "open",
+      payment_status: "unpaid",
+      mode: params.mode,
+      client_reference_id: params.client_reference_id,
+      metadata: params.metadata,
+      amount_total: amountTotal,
+      currency: params.line_items[0].price_data.currency,
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+    };
+    sessions.set(session.id, session);
+    return session;
+  };
+
+  stripeGateway.retrieveCheckoutSession = async (sessionId) => {
+    calls.retrieveCheckoutSession.push(sessionId);
+    return sessions.get(sessionId) ?? null;
+  };
+
+  stripeGateway.constructWebhookEvent = (rawBody, signature) => {
+    calls.constructWebhookEvent.push({ rawBody, signature });
+    if (!Buffer.isBuffer(rawBody) || signature !== "test-signature") {
+      throw new Error("Invalid signature.");
+    }
+    return JSON.parse(rawBody.toString("utf8"));
+  };
+
+  stripeGateway.createRefund = async (params, options) => {
+    calls.createRefund.push({ params, options });
+    return {
+      id: `re_test_${oid().toHexString()}`,
+      status: "succeeded",
+    };
+  };
+
+  return { calls, sessions };
+}
+
+test("Stripe SDK verifies webhooks against the exact raw payload and signing secret", () => {
+  process.env.STRIPE_SECRET_KEY = "sk_test_webhook";
+  process.env.STRIPE_WEBHOOK_SECRET = "whsec_webhook_test";
+  process.env.STRIPE_CURRENCY = "usd";
+  process.env.CLIENT_URL = "http://localhost:3000";
+  stripeGateway.constructWebhookEvent =
+    originalStripeGateway.constructWebhookEvent;
+
+  const payload = JSON.stringify({
+    id: `evt_${oid().toHexString()}`,
+    type: "checkout.session.completed",
+    data: { object: { id: "cs_test_signature" } },
+  });
+  const signer = new Stripe("sk_test_signature");
+  const signature = signer.webhooks.generateTestHeaderString({
+    payload,
+    secret: process.env.STRIPE_WEBHOOK_SECRET,
+  });
+
+  const event = stripeGateway.constructWebhookEvent(
+    Buffer.from(payload),
+    signature
+  );
+  assert.equal(event.type, "checkout.session.completed");
+  assert.throws(
+    () =>
+      stripeGateway.constructWebhookEvent(
+        Buffer.from(`${payload} `),
+        signature
+      ),
+    /Invalid Stripe webhook signature/
+  );
+});
+
 // ---------------------------------------------------------------------------
 // Order model
 // ---------------------------------------------------------------------------
@@ -821,6 +970,12 @@ test("Order schema defines refs, snapshots, defaults, timestamps, and non-duplic
     "paymentMethod",
     "paymentStatus",
     "transactionId",
+    "stripeCheckoutKey",
+    "stripeCheckoutSessionId",
+    "stripeCartId",
+    "currency",
+    "stripeRefundId",
+    "refundedAt",
     "paidAt",
     "status",
     "statusHistory",
@@ -832,6 +987,8 @@ test("Order schema defines refs, snapshots, defaults, timestamps, and non-duplic
   assert.equal(schema.path("paymentStatus").options.default, "unpaid");
   assert.equal(schema.path("status").options.default, "pending");
   assert.equal(schema.path("transactionId").options.default, null);
+  assert.equal(schema.path("stripeCheckoutSessionId").options.default, null);
+  assert.equal(schema.path("stripeCartId").options.default, null);
   assert.equal(schema.path("paidAt").options.default, null);
   assert.equal(schema.path("discountAmount").options.default, 0);
   assert.equal(schema.path("deliveryFee").options.default, 0);
@@ -874,6 +1031,16 @@ test("Order schema defines refs, snapshots, defaults, timestamps, and non-duplic
         keys.storeId === 1 && keys.status === 1 && keys.createdAt === -1
     ),
     "expected storeId/status/createdAt index"
+  );
+  assert.ok(
+    indexes.some(
+      ([keys, options]) =>
+        keys.stripeCheckoutKey === 1 &&
+        options.unique === true &&
+        options.partialFilterExpression?.paymentMethod ===
+          PAYMENT_METHODS.STRIPE
+    ),
+    "expected unique active Stripe checkout key"
   );
   assert.ok(
     !indexes.some(([keys]) => Object.keys(keys).length === 1 && keys.storeId === 1),
@@ -1090,6 +1257,10 @@ test("Order public JSON exposes snapshots and status history without internal fi
       },
     ],
   });
+  order.stripeCheckoutKey = "a".repeat(64);
+  order.stripeCheckoutSessionId = "cs_test_private";
+  order.stripeCartId = oid();
+  order.stripeRefundId = "re_test_private";
 
   const json = order.toPublicJSON();
   assert.equal(json.orderNumber, order.orderNumber);
@@ -1115,6 +1286,10 @@ test("Order public JSON exposes snapshots and status history without internal fi
   assert.equal(json.paymentStatus, "unpaid");
   assert.equal(json.transactionId, null);
   assert.equal(json.paidAt, null);
+  assert.equal(json.stripeCheckoutKey, undefined);
+  assert.equal(json.stripeCheckoutSessionId, undefined);
+  assert.equal(json.stripeCartId, undefined);
+  assert.equal(json.stripeRefundId, undefined);
   assert.equal(json.status, "confirmed");
   assert.equal(json.statusHistory.length, 2);
   assert.equal(json.statusHistory[1].status, "confirmed");
@@ -1122,6 +1297,7 @@ test("Order public JSON exposes snapshots and status history without internal fi
 
   const serialized = JSON.parse(JSON.stringify(order));
   assert.equal(serialized.__v, undefined);
+  assert.equal(serialized.stripeCheckoutKey, undefined);
   assert.equal(serialized.items[0]._id, undefined);
   assert.equal(serialized.items[0].name, "Historical Apples");
 });
@@ -1343,6 +1519,433 @@ test("HTTP COD order creation snapshots items, calculates totals, deducts stock,
   ]);
   assert.equal(productMock.calls.updateOne.length, 0);
   assert.equal(orderMock.calls.deleteOne.length, 0);
+});
+
+test("Stripe Checkout uses server prices, keeps the cart pending, and reuses an open session", async (t) => {
+  delete process.env.DELIVERY_FEE;
+  const stripe = configureStripeTest();
+  const customer = makeUserDoc("customer");
+  const fixture = await setupCheckoutFixture({
+    customer,
+    productOverrides: [
+      { price: 120, discountPrice: 100, stock: 10 },
+    ],
+    cartQuantities: [2],
+  });
+  const call = createHttpClient(await startTestServer(t));
+  const token = signAccessToken(customer);
+
+  const tampered = await call("/api/payments/checkout-session", {
+    method: "POST",
+    token,
+    body: { deliveryInfo: { ...VALID_DELIVERY }, amount: 0.01 },
+  });
+  assert.equal(tampered.status, 400);
+  assert.equal(stripe.calls.createCheckoutSession.length, 0);
+
+  const response = await call("/api/payments/checkout-session", {
+    method: "POST",
+    token,
+    body: { deliveryInfo: { ...VALID_DELIVERY } },
+  });
+  assert.equal(response.status, 201);
+  const payload = await response.json();
+  assert.equal(payload.data.order.paymentMethod, "stripe");
+  assert.equal(payload.data.order.paymentStatus, "unpaid");
+  assert.equal(payload.data.order.totalAmount, 260);
+  assert.equal(payload.data.order.currency, "usd");
+  assert.equal(payload.data.checkoutSession.url, "https://checkout.stripe.test/session");
+  assert.equal(fixture.cart.items.length, 1, "cart must remain until webhook confirmation");
+  assert.equal(String(fixture.cart.storeId), String(fixture.store._id));
+  assert.equal(fixture.products[0].stock, 8, "stock is reserved once");
+  assert.equal(fixture.orderMock.orders.length, 1);
+  assert.equal(stripe.calls.createCheckoutSession.length, 1);
+
+  const { params, options } = stripe.calls.createCheckoutSession[0];
+  assert.equal(params.mode, "payment");
+  assert.equal(params.payment_method_types[0], "card");
+  assert.equal(params.line_items[0].price_data.unit_amount, 10000);
+  assert.equal(params.line_items[0].quantity, 2);
+  assert.equal(params.line_items[1].price_data.unit_amount, 6000);
+  assert.equal(options.idempotencyKey, `greenbasket-order-${payload.data.order.id}`);
+  assert.equal(
+    stripe.calls.createCheckoutSession[0].params.metadata.customerId,
+    String(customer._id)
+  );
+  assert.ok(fixture.orderMock.orders[0].stripeCheckoutSessionId);
+
+  const sessionId = payload.data.checkoutSession.id;
+  const browserReturn = await call(
+    `/api/payments/success?session_id=${sessionId}`,
+    { token }
+  );
+  assert.equal(browserReturn.status, 200);
+  assert.equal(
+    (await browserReturn.json()).data.paymentStatus,
+    "unpaid",
+    "browser return must not confirm payment"
+  );
+
+  const otherCustomer = makeUserDoc("customer");
+  User.findById = async (id) =>
+    [customer, otherCustomer].find((user) => String(user._id) === String(id)) ??
+    null;
+  const foreignReturn = await call(
+    `/api/payments/success?session_id=${sessionId}`,
+    { token: signAccessToken(otherCustomer) }
+  );
+  assert.equal(foreignReturn.status, 404);
+
+  const repeated = await call("/api/payments/checkout-session", {
+    method: "POST",
+    token,
+    body: { deliveryInfo: { ...VALID_DELIVERY } },
+  });
+  assert.equal(repeated.status, 200);
+  assert.equal(stripe.calls.createCheckoutSession.length, 1);
+  assert.equal(stripe.calls.retrieveCheckoutSession.length, 1);
+  assert.equal(fixture.orderMock.orders.length, 1);
+  assert.equal(fixture.products[0].stock, 8);
+});
+
+test("concurrent identical Stripe checkout requests create at most one order and session", async (t) => {
+  const stripe = configureStripeTest();
+  const customer = makeUserDoc("customer");
+  const fixture = await setupCheckoutFixture({
+    customer,
+    productOverrides: [{ stock: 5 }],
+    cartQuantities: [1],
+  });
+  const call = createHttpClient(await startTestServer(t));
+  const token = signAccessToken(customer);
+  const request = () =>
+    call("/api/payments/checkout-session", {
+      method: "POST",
+      token,
+      body: { deliveryInfo: { ...VALID_DELIVERY } },
+    });
+
+  const responses = await Promise.all([request(), request()]);
+  assert.deepEqual(
+    responses.map((response) => response.status).sort(),
+    [200, 201]
+  );
+  const payloads = await Promise.all(responses.map((response) => response.json()));
+  assert.equal(payloads[0].data.order.id, payloads[1].data.order.id);
+  assert.equal(
+    payloads[0].data.checkoutSession.id,
+    payloads[1].data.checkoutSession.id
+  );
+  assert.equal(fixture.orderMock.orders.length, 1);
+  assert.equal(stripe.calls.createCheckoutSession.length, 1);
+  assert.equal(fixture.products[0].stock, 4);
+});
+
+test("Stripe Checkout requires an authenticated customer", async (t) => {
+  configureStripeTest();
+  const manager = makeUserDoc("store_manager");
+  installUserMock([manager]);
+  const call = createHttpClient(await startTestServer(t));
+
+  const unauthenticated = await call("/api/payments/checkout-session", {
+    method: "POST",
+    body: { deliveryInfo: { ...VALID_DELIVERY } },
+  });
+  assert.equal(unauthenticated.status, 401);
+
+  const forbidden = await call("/api/payments/checkout-session", {
+    method: "POST",
+    token: signAccessToken(manager),
+    body: { deliveryInfo: { ...VALID_DELIVERY } },
+  });
+  assert.equal(forbidden.status, 403);
+});
+
+test("Stripe Checkout session creation failure removes the order and restores stock", async (t) => {
+  configureStripeTest();
+  const customer = makeUserDoc("customer");
+  const fixture = await setupCheckoutFixture({
+    customer,
+    productOverrides: [{ stock: 5 }],
+    cartQuantities: [2],
+  });
+  stripeGateway.createCheckoutSession = async () => {
+    throw new Error("simulated Stripe outage");
+  };
+  const call = createHttpClient(await startTestServer(t));
+
+  const response = await call("/api/payments/checkout-session", {
+    method: "POST",
+    token: signAccessToken(customer),
+    body: { deliveryInfo: { ...VALID_DELIVERY } },
+  });
+  assert.equal(response.status, 500);
+  const payload = await response.json();
+  assert.equal(payload.message, "Unable to complete the order request.");
+  assert.ok(!JSON.stringify(payload).includes("simulated Stripe outage"));
+  assert.equal(fixture.orderMock.orders.length, 0);
+  assert.equal(fixture.products[0].stock, 5);
+  assert.equal(fixture.cart.items.length, 1);
+  assert.equal(fixture.cartMock.calls.findOneAndUpdate.length, 0);
+});
+
+test("Stripe Checkout rejects missing credentials before mutating stock or orders", async (t) => {
+  configureStripeTest();
+  delete process.env.STRIPE_SECRET_KEY;
+  const customer = makeUserDoc("customer");
+  const fixture = await setupCheckoutFixture({
+    customer,
+    productOverrides: [{ stock: 5 }],
+    cartQuantities: [2],
+  });
+  const call = createHttpClient(await startTestServer(t));
+
+  const response = await call("/api/payments/checkout-session", {
+    method: "POST",
+    token: signAccessToken(customer),
+    body: { deliveryInfo: { ...VALID_DELIVERY } },
+  });
+  assert.equal(response.status, 503);
+  assert.match((await response.json()).message, /STRIPE_SECRET_KEY/);
+  assert.equal(fixture.orderMock.orders.length, 0);
+  assert.equal(fixture.products[0].stock, 5);
+  assert.equal(fixture.cart.items.length, 1);
+});
+
+test("verified Stripe webhook marks the order paid and clears its unchanged cart exactly once", async (t) => {
+  configureStripeTest();
+  const customer = makeUserDoc("customer");
+  const fixture = await setupCheckoutFixture({
+    customer,
+    productOverrides: [{ stock: 5 }],
+    cartQuantities: [2],
+  });
+  const baseUrl = await startTestServer(t);
+  const call = createHttpClient(baseUrl);
+  const token = signAccessToken(customer);
+  const checkoutResponse = await call("/api/payments/checkout-session", {
+    method: "POST",
+    token,
+    body: { deliveryInfo: { ...VALID_DELIVERY } },
+  });
+  assert.equal(checkoutResponse.status, 201);
+  const checkout = (await checkoutResponse.json()).data;
+  const session = await stripeGateway.retrieveCheckoutSession(
+    checkout.checkoutSession.id
+  );
+  session.status = "complete";
+  session.payment_status = "paid";
+  session.payment_intent = "pi_test_paid";
+  const event = {
+    id: `evt_${oid().toHexString()}`,
+    type: "checkout.session.completed",
+    created: Math.floor(Date.now() / 1000),
+    data: { object: session },
+  };
+  const postWebhook = (signature) =>
+    fetch(`${baseUrl}/api/payments/webhook`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "stripe-signature": signature,
+      },
+      body: JSON.stringify(event),
+    });
+
+  const invalidSignature = await postWebhook("invalid");
+  assert.equal(invalidSignature.status, 400);
+  assert.equal(fixture.orderMock.orders[0].paymentStatus, "unpaid");
+
+  const firstDelivery = await postWebhook("test-signature");
+  assert.equal(firstDelivery.status, 200);
+  assert.equal(fixture.orderMock.orders[0].paymentStatus, "paid");
+  assert.equal(fixture.orderMock.orders[0].transactionId, "pi_test_paid");
+  assert.ok(fixture.orderMock.orders[0].paidAt instanceof Date);
+  assert.equal(fixture.cart.items.length, 0);
+  assert.equal(fixture.products[0].stock, 3);
+
+  const duplicateDelivery = await postWebhook("test-signature");
+  assert.equal(duplicateDelivery.status, 200);
+  assert.equal(fixture.orderMock.orders[0].paymentStatus, "paid");
+  assert.equal(fixture.products[0].stock, 3);
+});
+
+test("expired Stripe checkout fails the order, restores reserved stock once, and leaves the cart", async (t) => {
+  configureStripeTest();
+  const customer = makeUserDoc("customer");
+  const fixture = await setupCheckoutFixture({
+    customer,
+    productOverrides: [{ stock: 5 }],
+    cartQuantities: [2],
+  });
+  const baseUrl = await startTestServer(t);
+  const call = createHttpClient(baseUrl);
+  const checkoutResponse = await call("/api/payments/checkout-session", {
+    method: "POST",
+    token: signAccessToken(customer),
+    body: { deliveryInfo: { ...VALID_DELIVERY } },
+  });
+  const checkout = (await checkoutResponse.json()).data;
+  const session = await stripeGateway.retrieveCheckoutSession(
+    checkout.checkoutSession.id
+  );
+  session.status = "expired";
+  const event = {
+    id: `evt_${oid().toHexString()}`,
+    type: "checkout.session.expired",
+    created: Math.floor(Date.now() / 1000),
+    data: { object: session },
+  };
+  const postWebhook = () =>
+    fetch(`${baseUrl}/api/payments/webhook`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "stripe-signature": "test-signature",
+      },
+      body: JSON.stringify(event),
+    });
+
+  assert.equal((await postWebhook()).status, 200);
+  assert.equal(fixture.orderMock.orders[0].status, "cancelled");
+  assert.equal(fixture.orderMock.orders[0].paymentStatus, "failed");
+  assert.equal(fixture.products[0].stock, 5);
+  assert.equal(fixture.cart.items.length, 1);
+
+  assert.equal((await postWebhook()).status, 200);
+  assert.equal(fixture.products[0].stock, 5);
+});
+
+test("late payment for a cancelled Stripe order is refunded and never revives the order", async (t) => {
+  const stripe = configureStripeTest();
+  const customer = makeUserDoc("customer");
+  const fixture = await setupCheckoutFixture({
+    customer,
+    productOverrides: [{ stock: 5 }],
+    cartQuantities: [2],
+  });
+  const baseUrl = await startTestServer(t);
+  const call = createHttpClient(baseUrl);
+  const token = signAccessToken(customer);
+  const checkoutResponse = await call("/api/payments/checkout-session", {
+    method: "POST",
+    token,
+    body: { deliveryInfo: { ...VALID_DELIVERY } },
+  });
+  const checkout = (await checkoutResponse.json()).data;
+  const cancelled = await call(
+    `/api/orders/my/${checkout.order.id}/cancel`,
+    { method: "POST", token }
+  );
+  assert.equal(cancelled.status, 200);
+  assert.equal(fixture.products[0].stock, 5);
+
+  const session = await stripeGateway.retrieveCheckoutSession(
+    checkout.checkoutSession.id
+  );
+  session.status = "complete";
+  session.payment_status = "paid";
+  session.payment_intent = "pi_test_late";
+  const event = {
+    id: `evt_${oid().toHexString()}`,
+    type: "checkout.session.completed",
+    created: Math.floor(Date.now() / 1000),
+    data: { object: session },
+  };
+  const webhook = await fetch(`${baseUrl}/api/payments/webhook`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "stripe-signature": "test-signature",
+    },
+    body: JSON.stringify(event),
+  });
+
+  assert.equal(webhook.status, 200);
+  assert.equal(fixture.orderMock.orders[0].status, "cancelled");
+  assert.equal(fixture.orderMock.orders[0].paymentStatus, "refunded");
+  assert.equal(fixture.orderMock.orders[0].transactionId, "pi_test_late");
+  assert.equal(stripe.calls.createRefund.length, 1);
+  assert.equal(fixture.products[0].stock, 5);
+  assert.equal(fixture.cart.items.length, 1);
+
+  const duplicateWebhook = await fetch(`${baseUrl}/api/payments/webhook`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "stripe-signature": "test-signature",
+    },
+    body: JSON.stringify(event),
+  });
+  assert.equal(duplicateWebhook.status, 200);
+  assert.equal(stripe.calls.createRefund.length, 1);
+});
+
+test("payment callback routes only report the authenticated customer's persisted state", async (t) => {
+  configureStripeTest();
+  const customer = makeUserDoc("customer");
+  const fixture = await setupCheckoutFixture({ customer });
+  const baseUrl = await startTestServer(t);
+  const call = createHttpClient(baseUrl);
+
+  const invalid = await call("/api/payments/success?session_id=invalid", {
+    token: signAccessToken(customer),
+  });
+  assert.equal(invalid.status, 400);
+  const invalidOrder = await call("/api/payments/cancel?order_id=invalid", {
+    token: signAccessToken(customer),
+  });
+  assert.equal(invalidOrder.status, 400);
+
+  const unauthorized = await call(
+    "/api/payments/success?session_id=cs_test_aaaaaaaaaaaaaaaaaaaaaaaa",
+    {}
+  );
+  assert.equal(unauthorized.status, 401);
+  assert.equal(fixture.orderMock.calls.findOne.length, 0);
+});
+
+test("Stripe orders cannot be fulfilled before payment or cancelled after payment", async (t) => {
+  const store = makeStore();
+  const manager = makeUserDoc("store_manager", {
+    assignedStoreId: store._id,
+  });
+  store.managerId = manager._id;
+  const order = makeOrderDoc({
+    storeId: store._id,
+    paymentMethod: PAYMENT_METHODS.STRIPE,
+    paymentStatus: PAYMENT_STATUSES.UNPAID,
+    stripeCheckoutSessionId: "cs_test_order_status",
+  });
+  const orderMock = installOrderMock([order]);
+  installStoreMock([store]);
+  installUserMock([manager]);
+  const call = createHttpClient(await startTestServer(t));
+  const token = signAccessToken(manager);
+
+  const prematureConfirmation = await call(
+    `/api/orders/store/${order._id}/status`,
+    {
+      method: "PATCH",
+      token,
+      body: { status: ORDER_STATUSES.CONFIRMED },
+    }
+  );
+  assert.equal(prematureConfirmation.status, 409);
+
+  order.paymentStatus = PAYMENT_STATUSES.PAID;
+  order.transactionId = "pi_test_paid";
+  order.paidAt = new Date();
+  const paidCancellation = await call(
+    `/api/orders/store/${order._id}/status`,
+    {
+      method: "PATCH",
+      token,
+      body: { status: ORDER_STATUSES.CANCELLED },
+    }
+  );
+  assert.equal(paidCancellation.status, 409);
+  assert.equal(orderMock.calls.findOneAndUpdate.length, 0);
 });
 
 test("HTTP order creation rejects missing or empty carts without touching orders or stock", async (t) => {
