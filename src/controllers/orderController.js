@@ -3,6 +3,7 @@ import mongoose from "mongoose";
 import Cart from "../models/Cart.js";
 import Order, {
   ORDER_STATUSES,
+  ORDER_STATUS_VALUES,
   PAYMENT_METHODS,
   PAYMENT_STATUSES,
 } from "../models/Order.js";
@@ -17,6 +18,39 @@ const PHONE_PATTERN = /^\+?[0-9][0-9\s\-()]{6,19}$/;
 const CREATE_ORDER_FIELDS = Object.freeze(["paymentMethod", "deliveryInfo"]);
 const DELIVERY_INFO_FIELDS = Object.freeze(["name", "phone", "address"]);
 const LIST_QUERY_FIELDS = Object.freeze(["page", "limit"]);
+const MANAGER_LIST_QUERY_FIELDS = Object.freeze(["page", "limit", "status"]);
+const STATUS_UPDATE_FIELDS = Object.freeze(["status"]);
+
+// Statuses a store manager may transition to from each current order status.
+// Terminal states (delivered, cancelled) have no outgoing transitions.
+const MANAGER_ALLOWED_TRANSITIONS = Object.freeze({
+  [ORDER_STATUSES.PENDING]: Object.freeze([
+    ORDER_STATUSES.CONFIRMED,
+    ORDER_STATUSES.CANCELLED,
+  ]),
+  [ORDER_STATUSES.CONFIRMED]: Object.freeze([
+    ORDER_STATUSES.READY_FOR_DELIVERY,
+    ORDER_STATUSES.CANCELLED,
+  ]),
+  [ORDER_STATUSES.READY_FOR_DELIVERY]: Object.freeze([
+    ORDER_STATUSES.OUT_FOR_DELIVERY,
+  ]),
+  [ORDER_STATUSES.OUT_FOR_DELIVERY]: Object.freeze([
+    ORDER_STATUSES.DELIVERED,
+  ]),
+  [ORDER_STATUSES.DELIVERED]: Object.freeze([]),
+  [ORDER_STATUSES.CANCELLED]: Object.freeze([]),
+});
+
+const MANAGER_STATUS_NOTES = Object.freeze({
+  [ORDER_STATUSES.CONFIRMED]: "Order confirmed by store manager.",
+  [ORDER_STATUSES.READY_FOR_DELIVERY]:
+    "Order marked ready for delivery by store manager.",
+  [ORDER_STATUSES.OUT_FOR_DELIVERY]:
+    "Order marked out for delivery by store manager.",
+  [ORDER_STATUSES.DELIVERED]: "Order marked delivered by store manager.",
+  [ORDER_STATUSES.CANCELLED]: "Order cancelled by store manager.",
+});
 
 const DEFAULT_PAGE = 1;
 const DEFAULT_PAGE_LIMIT = 10;
@@ -159,9 +193,9 @@ function validateDeliveryInfo(value) {
   return { name, phone, address };
 }
 
-function parsePagination(query) {
+function parsePagination(query, allowedFields = LIST_QUERY_FIELDS) {
   const unexpected = Object.keys(query).filter(
-    (key) => !LIST_QUERY_FIELDS.includes(key)
+    (key) => !allowedFields.includes(key)
   );
   if (unexpected.length > 0) {
     throw new ApiError(
@@ -190,6 +224,40 @@ function parsePagination(query) {
   }
 
   return { page, limit };
+}
+
+function buildPaginationMeta(page, limit, total) {
+  return {
+    page,
+    limit,
+    total,
+    totalPages: total === 0 ? 0 : Math.ceil(total / limit),
+    hasNextPage: page * limit < total,
+    hasPreviousPage: page > 1,
+  };
+}
+
+function validateManagerStatus(value) {
+  if (value === undefined || value === null || value === "") {
+    throw new ApiError(400, "status is required.");
+  }
+
+  if (typeof value !== "string" || !ORDER_STATUS_VALUES.includes(value)) {
+    throw new ApiError(
+      400,
+      `Unsupported order status. status must be one of: ${ORDER_STATUS_VALUES.join(", ")}.`
+    );
+  }
+
+  return value;
+}
+
+function parseManagerOrderListQuery(query) {
+  const { page, limit } = parsePagination(query, MANAGER_LIST_QUERY_FIELDS);
+  const status =
+    query.status === undefined ? null : validateManagerStatus(query.status);
+
+  return { page, limit, status };
 }
 
 function isDuplicateOrderNumberError(error) {
@@ -520,6 +588,126 @@ async function restoreDeductedStock(deducted) {
   }
 }
 
+/**
+ * Resolve the store manager's assigned store from trusted database records.
+ * The client can never supply or override the store id used for order scoping.
+ */
+async function resolveManagerStore(req) {
+  const rawStoreId = req.user?.assignedStoreId ?? req.storeId;
+  if (!rawStoreId) {
+    throw new ApiError(403, "Forbidden: store manager has no assigned store.");
+  }
+
+  const storeId = requireObjectId(String(rawStoreId), "store id");
+  const store = await Store.findById(storeId);
+
+  if (!store) {
+    throw new ApiError(404, "Assigned store not found.");
+  }
+
+  if (
+    !req.user?.id ||
+    !store.managerId ||
+    String(store.managerId) !== String(req.user.id)
+  ) {
+    throw new ApiError(
+      403,
+      "Forbidden: you can only manage orders for your assigned store."
+    );
+  }
+
+  if (!store.isActive) {
+    throw new ApiError(403, "Forbidden: assigned store is inactive.");
+  }
+
+  return store;
+}
+
+/**
+ * Restore stock for an order that was just atomically transitioned to
+ * cancelled. Quantities come only from stored order item snapshots.
+ *
+ * MongoDB transactions are not available in this project, so restoration is
+ * compensated best-effort: if a product update fails, already-restored stock is
+ * decremented again and the order is reverted to its previous status/history.
+ * This is NOT transaction-level atomicity; a failed compensation can leave
+ * stock or status inconsistent and is logged for operators.
+ */
+async function restoreCancelledOrderStockOrRollback(
+  order,
+  { orderScopeFilter, previousStatus, historyEntry }
+) {
+  const restored = [];
+
+  try {
+    const items = Array.isArray(order?.items) ? order.items : [];
+
+    for (const item of items) {
+      const productId = item?.productId ? String(item.productId) : "";
+      if (!isValidObjectId(productId)) {
+        throw new Error(
+          "Cancelled order contains an invalid product reference."
+        );
+      }
+
+      if (!isPositiveInteger(item.quantity)) {
+        throw new Error("Cancelled order contains an invalid item quantity.");
+      }
+
+      const result = await Product.updateOne(
+        { _id: productId },
+        { $inc: { stock: item.quantity } }
+      );
+
+      // A deleted product cannot receive restored stock. Skip it safely while
+      // still restoring every other snapshot in the order.
+      if (result && result.matchedCount === 0) {
+        continue;
+      }
+
+      restored.push({ productId, quantity: item.quantity });
+    }
+  } catch (restoreError) {
+    // Best-effort compensation: undo partial restorations and return the order
+    // to its previous status so the cancellation can be retried safely.
+    for (const entry of restored) {
+      try {
+        await Product.updateOne(
+          { _id: entry.productId },
+          { $inc: { stock: -entry.quantity } }
+        );
+      } catch (compensationError) {
+        console.error(
+          `Failed to undo stock restoration for product ${entry.productId}:`,
+          compensationError?.message || compensationError
+        );
+      }
+    }
+
+    try {
+      await Order.updateOne(
+        { ...orderScopeFilter, status: ORDER_STATUSES.CANCELLED },
+        {
+          $set: { status: previousStatus },
+          $pull: {
+            statusHistory: {
+              status: ORDER_STATUSES.CANCELLED,
+              changedAt: historyEntry.changedAt,
+            },
+          },
+        }
+      );
+    } catch (compensationError) {
+      console.error(
+        "Failed to revert order status after stock restoration failure:",
+        compensationError?.message || compensationError
+      );
+    }
+
+    throw restoreError;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Customer order endpoints (route-level authenticate + customer guard)
 // ---------------------------------------------------------------------------
@@ -724,14 +912,7 @@ export async function getMyOrders(req, res, next) {
             storesById.get(String(order.storeId)) ?? null
           )
         ),
-        pagination: {
-          page,
-          limit,
-          total,
-          totalPages: total === 0 ? 0 : Math.ceil(total / limit),
-          hasNextPage: page * limit < total,
-          hasPreviousPage: page > 1,
-        },
+        pagination: buildPaginationMeta(page, limit, total),
       },
     });
   } catch (error) {
@@ -821,71 +1002,168 @@ export async function cancelMyOrder(req, res, next) {
       );
     }
 
-    const restored = [];
-    try {
-      const items = Array.isArray(cancelledOrder.items)
-        ? cancelledOrder.items
-        : [];
-
-      for (const item of items) {
-        await Product.updateOne(
-          { _id: item.productId },
-          { $inc: { stock: item.quantity } }
-        );
-        restored.push({
-          productId: item.productId,
-          quantity: item.quantity,
-        });
-      }
-    } catch (restoreError) {
-      // Best-effort compensation: undo partial restorations and return the
-      // order to pending so the customer can retry cancellation safely.
-      for (const entry of restored) {
-        try {
-          await Product.updateOne(
-            { _id: entry.productId },
-            { $inc: { stock: -entry.quantity } }
-          );
-        } catch (compensationError) {
-          console.error(
-            `Failed to undo stock restoration for product ${entry.productId}:`,
-            compensationError?.message || compensationError
-          );
-        }
-      }
-
-      try {
-        await Order.updateOne(
-          {
-            _id: orderId,
-            customerId,
-            status: ORDER_STATUSES.CANCELLED,
-          },
-          {
-            $set: { status: ORDER_STATUSES.PENDING },
-            $pull: {
-              statusHistory: {
-                status: ORDER_STATUSES.CANCELLED,
-                changedAt: cancelEntry.changedAt,
-              },
-            },
-          }
-        );
-      } catch (compensationError) {
-        console.error(
-          "Failed to revert order status after stock restoration failure:",
-          compensationError?.message || compensationError
-        );
-      }
-
-      throw restoreError;
-    }
+    await restoreCancelledOrderStockOrRollback(cancelledOrder, {
+      orderScopeFilter: { _id: orderId, customerId },
+      previousStatus: ORDER_STATUSES.PENDING,
+      historyEntry: cancelEntry,
+    });
 
     return res.status(200).json({
       success: true,
       message: "Order cancelled successfully.",
       data: {
         order: serializeOrderForResponse(cancelledOrder, store),
+      },
+    });
+  } catch (error) {
+    return next(mapOrderError(error));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Store manager order endpoints (route-level authenticate + manager guard)
+// ---------------------------------------------------------------------------
+
+/**
+ * GET /api/orders/store
+ * Paginated orders belonging only to the authenticated manager's assigned store.
+ */
+export async function getStoreOrders(req, res, next) {
+  try {
+    const store = await resolveManagerStore(req);
+    const { page, limit, status } = parseManagerOrderListQuery(getQuery(req));
+    const skip = (page - 1) * limit;
+    const filter = { storeId: String(store._id) };
+
+    if (status) {
+      filter.status = status;
+    }
+
+    const [orders, total] = await Promise.all([
+      Order.find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip(skip)
+        .limit(limit),
+      Order.countDocuments(filter),
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        orders: (orders || []).map((order) => buildOrderSummary(order, store)),
+        pagination: buildPaginationMeta(page, limit, total),
+      },
+    });
+  } catch (error) {
+    return next(mapOrderError(error));
+  }
+}
+
+/**
+ * GET /api/orders/store/:id
+ * Full details of one order belonging to the manager's assigned store.
+ */
+export async function getStoreOrderDetails(req, res, next) {
+  try {
+    const orderId = requireObjectId(req.params?.id, "orderId");
+    const store = await resolveManagerStore(req);
+
+    const order = await Order.findOne({
+      _id: orderId,
+      storeId: String(store._id),
+    });
+    if (!order) {
+      throw new ApiError(404, "Order not found.");
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        order: serializeOrderForResponse(order, store),
+      },
+    });
+  } catch (error) {
+    return next(mapOrderError(error));
+  }
+}
+
+/**
+ * PATCH /api/orders/store/:id/status
+ * Apply one validated workflow transition to an order in the manager's store.
+ * Only cancellation restores stock, using an atomic source-status guard so
+ * repeated or concurrent cancellations restore stock at most once.
+ */
+export async function updateStoreOrderStatus(req, res, next) {
+  try {
+    const orderId = requireObjectId(req.params?.id, "orderId");
+    const body = getBody(req);
+
+    assertAllowedFields(
+      body,
+      STATUS_UPDATE_FIELDS,
+      "Unexpected field(s) in order status request"
+    );
+    const nextStatus = validateManagerStatus(body.status);
+    const store = await resolveManagerStore(req);
+    const storeId = String(store._id);
+
+    const existingOrder = await Order.findOne({ _id: orderId, storeId });
+    if (!existingOrder) {
+      throw new ApiError(404, "Order not found.");
+    }
+
+    const previousStatus = existingOrder.status;
+    const allowedNextStatuses =
+      MANAGER_ALLOWED_TRANSITIONS[previousStatus] || [];
+
+    if (!allowedNextStatuses.includes(nextStatus)) {
+      throw new ApiError(
+        409,
+        `Invalid status transition from "${previousStatus}" to "${nextStatus}".`
+      );
+    }
+
+    const historyEntry = {
+      status: nextStatus,
+      changedAt: new Date(),
+      note: MANAGER_STATUS_NOTES[nextStatus],
+    };
+
+    // The source-status filter ensures only one concurrent request can apply a
+    // transition (and, for cancellation, trigger stock restoration).
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: orderId,
+        storeId,
+        status: previousStatus,
+      },
+      {
+        $set: { status: nextStatus },
+        $push: { statusHistory: historyEntry },
+      },
+      { new: true, runValidators: true }
+    );
+
+    if (!updatedOrder) {
+      throw new ApiError(
+        409,
+        "Order status changed before it could be updated. Please refresh and try again."
+      );
+    }
+
+    if (nextStatus === ORDER_STATUSES.CANCELLED) {
+      await restoreCancelledOrderStockOrRollback(updatedOrder, {
+        orderScopeFilter: { _id: orderId, storeId },
+        previousStatus,
+        historyEntry,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Order status updated successfully.",
+      data: {
+        order: serializeOrderForResponse(updatedOrder, store),
       },
     });
   } catch (error) {
