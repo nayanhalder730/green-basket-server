@@ -73,6 +73,7 @@ const originals = {
   storeFind: Store.find,
   storeFindById: Store.findById,
   storeFindOne: Store.findOne,
+  storeFindOneAndUpdate: Store.findOneAndUpdate,
   storeCountDocuments: Store.countDocuments,
   storeSave: Store.prototype.save,
 };
@@ -101,6 +102,7 @@ test.afterEach(() => {
   Store.find = originals.storeFind;
   Store.findById = originals.storeFindById;
   Store.findOne = originals.storeFindOne;
+  Store.findOneAndUpdate = originals.storeFindOneAndUpdate;
   Store.countDocuments = originals.storeCountDocuments;
   Store.prototype.save = originals.storeSave;
 
@@ -388,6 +390,7 @@ function installStoreAssignmentMocks({
     userFindById: [],
     storeFindById: [],
     storeFindOne: [],
+    storeFindOneAndUpdate: [],
     storeSave: [],
     storeDeleteOne: [],
     userUpdateOne: [],
@@ -403,14 +406,29 @@ function installStoreAssignmentMocks({
     if (options.storeFindByIdError) {
       throw options.storeFindByIdError;
     }
-    return (
-      storesList.find((store) => String(store._id) === String(id)) ?? null
-    );
+    if (options.beforeStoreFindById) {
+      await options.beforeStoreFindById(id);
+    }
+    const store =
+      storesList.find((entry) => String(entry._id) === String(id)) ?? null;
+    return store ? Store.hydrate(store.toObject()) : null;
   };
 
   Store.findOne = async (filter = {}) => {
     calls.storeFindOne.push(filter);
     return storesList.find((store) => matchesFilter(store, filter)) ?? null;
+  };
+
+  Store.findOneAndUpdate = async (filter = {}, update = {}) => {
+    calls.storeFindOneAndUpdate.push({ filter, update });
+    if (options.storeFindOneAndUpdateError) {
+      throw options.storeFindOneAndUpdateError;
+    }
+
+    const store = storesList.find((entry) => matchesFilter(entry, filter));
+    if (!store) return null;
+    Object.assign(store, update.$set || {});
+    return store;
   };
 
   Store.prototype.save = async function () {
@@ -435,11 +453,29 @@ function installStoreAssignmentMocks({
       return options.userUpdateOne(
         filter,
         update,
-        calls.userUpdateOne.length - 1
+        calls.userUpdateOne.length - 1,
+        applyUserUpdate
       );
     }
-    return { matchedCount: 1, modifiedCount: 1 };
+
+    return applyUserUpdate(filter, update);
   };
+
+  function applyUserUpdate(filter, update) {
+    const user = usersList.find((entry) => matchesFilter(entry, filter));
+    if (!user) return { matchedCount: 0, modifiedCount: 0 };
+
+    const fields = update?.$set || {};
+    const changed = Object.entries(fields).some(([field, value]) => {
+      const current = user[field];
+      return String(current ?? "") !== String(value ?? "");
+    });
+    Object.assign(user, fields);
+    return {
+      matchedCount: 1,
+      modifiedCount: changed ? 1 : 0,
+    };
+  }
 
   return { calls, users: usersList, stores: storesList };
 }
@@ -1685,20 +1721,27 @@ test("HTTP admin store APIs assign and reassign store managers while synchronizi
       update: { $set: { assignedStoreId: createdStore._id } },
     },
   ]);
+  assert.equal(
+    String(creationManager.assignedStoreId),
+    String(createdStore._id)
+  );
   assert.equal(creationMocks.calls.storeDeleteOne.length, 0);
 
   // Reassign an existing store to a different free manager.
-  const previousManagerId = oid();
   const freeManager = makeUser(USER_ROLES.STORE_MANAGER, {
     name: "Replacement Manager",
     assignedStoreId: null,
   });
   const existingStore = makeStore({
     name: "Existing Store",
-    managerId: previousManagerId,
   });
+  const previousManager = makeUser(USER_ROLES.STORE_MANAGER, {
+    name: "Previous Manager",
+    assignedStoreId: existingStore._id,
+  });
+  existingStore.managerId = previousManager._id;
   const reassignmentMocks = installStoreAssignmentMocks({
-    users: [admin, freeManager],
+    users: [admin, previousManager, freeManager],
     stores: [existingStore],
   });
 
@@ -1716,7 +1759,26 @@ test("HTTP admin store APIs assign and reassign store managers while synchronizi
     String(freeManager._id)
   );
   assert.equal(String(existingStore.managerId), String(freeManager._id));
-  assert.equal(reassignmentMocks.calls.storeSave.length, 1);
+  assert.equal(
+    String(freeManager.assignedStoreId),
+    String(existingStore._id)
+  );
+  assert.equal(previousManager.assignedStoreId, null);
+  assert.equal(reassignmentMocks.calls.storeSave.length, 0);
+  assert.equal(reassignmentMocks.calls.storeFindOneAndUpdate.length, 1);
+  assert.deepEqual(
+    reassignmentMocks.calls.storeFindOneAndUpdate[0].filter,
+    {
+      _id: String(existingStore._id),
+      managerId: String(previousManager._id),
+    }
+  );
+  assert.equal(
+    String(
+      reassignmentMocks.calls.storeFindOneAndUpdate[0].update.$set.managerId
+    ),
+    String(freeManager._id)
+  );
   assert.equal(reassignmentMocks.calls.userUpdateOne.length, 2);
   assert.deepEqual(reassignmentMocks.calls.userUpdateOne[0], {
     filter: {
@@ -1729,11 +1791,267 @@ test("HTTP admin store APIs assign and reassign store managers while synchronizi
   });
   assert.deepEqual(reassignmentMocks.calls.userUpdateOne[1], {
     filter: {
-      _id: String(previousManagerId),
+      _id: String(previousManager._id),
+      role: "store_manager",
       assignedStoreId: existingStore._id,
     },
     update: { $set: { assignedStoreId: null } },
   });
+});
+
+test("HTTP store reassignment rejects a failed new-manager claim without changing either assignment", async (t) => {
+  const admin = makeUser(USER_ROLES.ADMIN);
+  const store = makeStore();
+  const previousManager = makeUser(USER_ROLES.STORE_MANAGER, {
+    assignedStoreId: store._id,
+  });
+  const nextManager = makeUser(USER_ROLES.STORE_MANAGER);
+  store.managerId = previousManager._id;
+
+  const mocks = installStoreAssignmentMocks({
+    users: [admin, previousManager, nextManager],
+    stores: [store],
+    options: {
+      userUpdateOne(_filter, _update, index) {
+        return index === 0
+          ? { matchedCount: 0, modifiedCount: 0 }
+          : { matchedCount: 1, modifiedCount: 1 };
+      },
+    },
+  });
+
+  const call = createHttpClient(await startTestServer(t));
+  const response = await call(`/api/stores/${store._id}`, {
+    method: "PATCH",
+    token: signAccessToken(admin),
+    body: { managerId: String(nextManager._id) },
+  });
+
+  assert.equal(response.status, 409);
+  assert.equal(String(store.managerId), String(previousManager._id));
+  assert.equal(String(previousManager.assignedStoreId), String(store._id));
+  assert.equal(nextManager.assignedStoreId, null);
+  assert.equal(mocks.calls.storeFindOneAndUpdate.length, 0);
+  assert.equal(mocks.calls.userUpdateOne.length, 1);
+});
+
+test("HTTP store reassignment rejects a missing or stale previous manager before writes", async (t) => {
+  const admin = makeUser(USER_ROLES.ADMIN);
+  const call = createHttpClient(await startTestServer(t));
+
+  for (const includePreviousManager of [false, true]) {
+    const store = makeStore();
+    const previousManagerId = store.managerId;
+    const previousManager = includePreviousManager
+      ? makeUser(USER_ROLES.STORE_MANAGER, {
+          _id: previousManagerId,
+          assignedStoreId: null,
+        })
+      : null;
+    const nextManager = makeUser(USER_ROLES.STORE_MANAGER);
+
+    const mocks = installStoreAssignmentMocks({
+      users: [admin, nextManager, ...(previousManager ? [previousManager] : [])],
+      stores: [store],
+    });
+    const response = await call(`/api/stores/${store._id}`, {
+      method: "PATCH",
+      token: signAccessToken(admin),
+      body: { managerId: String(nextManager._id) },
+    });
+
+    assert.equal(response.status, 409);
+    assert.equal(String(store.managerId), String(previousManagerId));
+    assert.equal(nextManager.assignedStoreId, null);
+    assert.equal(mocks.calls.userUpdateOne.length, 0);
+    assert.equal(mocks.calls.storeFindOneAndUpdate.length, 0);
+  }
+});
+
+test("HTTP store reassignment rolls back the new claim when previous-manager cleanup fails", async (t) => {
+  const admin = makeUser(USER_ROLES.ADMIN);
+  const call = createHttpClient(await startTestServer(t));
+
+  for (const cleanupFailure of ["not-modified", "throws"]) {
+    const store = makeStore();
+    const previousManager = makeUser(USER_ROLES.STORE_MANAGER, {
+      assignedStoreId: store._id,
+    });
+    const nextManager = makeUser(USER_ROLES.STORE_MANAGER);
+    store.managerId = previousManager._id;
+
+    const mocks = installStoreAssignmentMocks({
+      users: [admin, previousManager, nextManager],
+      stores: [store],
+      options: {
+        userUpdateOne(filter, update, index, applyUserUpdate) {
+          if (index === 1) {
+            if (cleanupFailure === "throws") {
+              throw new Error("previous-manager cleanup unavailable");
+            }
+            return { matchedCount: 0, modifiedCount: 0 };
+          }
+          return applyUserUpdate(filter, update);
+        },
+      },
+    });
+
+    const response = await call(`/api/stores/${store._id}`, {
+      method: "PATCH",
+      token: signAccessToken(admin),
+      body: { managerId: String(nextManager._id) },
+    });
+
+    assert.equal(response.status, cleanupFailure === "throws" ? 500 : 409);
+    assert.equal(String(store.managerId), String(previousManager._id));
+    assert.equal(String(previousManager.assignedStoreId), String(store._id));
+    assert.equal(nextManager.assignedStoreId, null);
+    assert.equal(mocks.calls.storeFindOneAndUpdate.length, 0);
+    assert.equal(mocks.calls.userUpdateOne.length, 3);
+    if (cleanupFailure === "throws") {
+      assert.deepEqual(await response.json(), {
+        success: false,
+        message: "Unable to complete the store request.",
+      });
+    }
+  }
+});
+
+test("HTTP store reassignment compensates manager references after Store write failure", async (t) => {
+  const admin = makeUser(USER_ROLES.ADMIN);
+  const store = makeStore();
+  const previousManager = makeUser(USER_ROLES.STORE_MANAGER, {
+    assignedStoreId: store._id,
+  });
+  const nextManager = makeUser(USER_ROLES.STORE_MANAGER);
+  store.managerId = previousManager._id;
+
+  const mocks = installStoreAssignmentMocks({
+    users: [admin, previousManager, nextManager],
+    stores: [store],
+    options: {
+      storeFindOneAndUpdateError: new Error("store write failure"),
+    },
+  });
+
+  const call = createHttpClient(await startTestServer(t));
+  const response = await call(`/api/stores/${store._id}`, {
+    method: "PATCH",
+    token: signAccessToken(admin),
+    body: { managerId: String(nextManager._id) },
+  });
+
+  assert.equal(response.status, 500);
+  assert.deepEqual(await response.json(), {
+    success: false,
+    message: "Unable to complete the store request.",
+  });
+  assert.equal(String(store.managerId), String(previousManager._id));
+  assert.equal(String(previousManager.assignedStoreId), String(store._id));
+  assert.equal(nextManager.assignedStoreId, null);
+  assert.equal(mocks.calls.userUpdateOne.length, 4);
+  assert.deepEqual(mocks.calls.userUpdateOne[2].update, {
+    $set: { assignedStoreId: String(store._id) },
+  });
+  assert.deepEqual(mocks.calls.userUpdateOne[3].update, {
+    $set: { assignedStoreId: null },
+  });
+});
+
+test("HTTP store reassignment reports rollback failures without claiming success", async (t) => {
+  const admin = makeUser(USER_ROLES.ADMIN);
+  const store = makeStore();
+  const previousManager = makeUser(USER_ROLES.STORE_MANAGER, {
+    assignedStoreId: store._id,
+  });
+  const nextManager = makeUser(USER_ROLES.STORE_MANAGER);
+  store.managerId = previousManager._id;
+
+  const mocks = installStoreAssignmentMocks({
+    users: [admin, previousManager, nextManager],
+    stores: [store],
+    options: {
+      storeFindOneAndUpdateError: new Error("store write failure"),
+      userUpdateOne(filter, update, index, applyUserUpdate) {
+        if (index === 2) {
+          return { matchedCount: 0, modifiedCount: 0 };
+        }
+        return applyUserUpdate(filter, update);
+      },
+    },
+  });
+
+  const call = createHttpClient(await startTestServer(t));
+  const response = await call(`/api/stores/${store._id}`, {
+    method: "PATCH",
+    token: signAccessToken(admin),
+    body: { managerId: String(nextManager._id) },
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 500);
+  assert.match(body.message, /rollback could not be verified/i);
+  assert.equal(String(store.managerId), String(previousManager._id));
+  assert.equal(previousManager.assignedStoreId, null);
+  assert.equal(nextManager.assignedStoreId, null);
+  assert.equal(mocks.calls.userUpdateOne.length, 4);
+});
+
+test("concurrent reassignment attempts cannot both claim the same previous manager", async (t) => {
+  const admin = makeUser(USER_ROLES.ADMIN);
+  const store = makeStore();
+  const previousManager = makeUser(USER_ROLES.STORE_MANAGER, {
+    assignedStoreId: store._id,
+  });
+  const firstNextManager = makeUser(USER_ROLES.STORE_MANAGER);
+  const secondNextManager = makeUser(USER_ROLES.STORE_MANAGER);
+  store.managerId = previousManager._id;
+
+  let arrivals = 0;
+  let releaseReads;
+  const storeReadBarrier = new Promise((resolve) => {
+    releaseReads = resolve;
+  });
+  const mocks = installStoreAssignmentMocks({
+    users: [admin, previousManager, firstNextManager, secondNextManager],
+    stores: [store],
+    options: {
+      async beforeStoreFindById() {
+        arrivals += 1;
+        if (arrivals === 2) releaseReads();
+        if (arrivals <= 2) await storeReadBarrier;
+      },
+    },
+  });
+
+  const call = createHttpClient(await startTestServer(t));
+  const token = signAccessToken(admin);
+  const responses = await Promise.all([
+    call(`/api/stores/${store._id}`, {
+      method: "PATCH",
+      token,
+      body: { managerId: String(firstNextManager._id) },
+    }),
+    call(`/api/stores/${store._id}`, {
+      method: "PATCH",
+      token,
+      body: { managerId: String(secondNextManager._id) },
+    }),
+  ]);
+  const statuses = responses.map((response) => response.status).sort();
+
+  assert.deepEqual(statuses, [200, 409]);
+  const assignedManager = [firstNextManager, secondNextManager].find(
+    (manager) => String(manager.assignedStoreId) === String(store._id)
+  );
+  const unassignedManager = [firstNextManager, secondNextManager].find(
+    (manager) => manager !== assignedManager
+  );
+  assert.ok(assignedManager);
+  assert.equal(String(store.managerId), String(assignedManager._id));
+  assert.equal(previousManager.assignedStoreId, null);
+  assert.equal(unassignedManager.assignedStoreId, null);
+  assert.equal(mocks.calls.storeFindOneAndUpdate.length, 1);
 });
 
 test("HTTP admin store assignment rejects invalid Store or Manager IDs before assignment writes", async (t) => {
@@ -1933,17 +2251,22 @@ test("HTTP admin store assignment preserves rollback behavior when the manager c
   });
   assert.equal(creationMocks.calls.userUpdateOne.length, 1);
 
-  // Reassignment rolls back the claimed new manager if saving the store fails.
-  const previousManagerId = oid();
+  // Reassignment restores both manager assignments if the Store write fails.
   const freeManager = makeUser(USER_ROLES.STORE_MANAGER, {
     assignedStoreId: null,
   });
-  const store = makeStore({ managerId: previousManagerId });
+  const store = makeStore();
+  const previousManager = makeUser(USER_ROLES.STORE_MANAGER, {
+    assignedStoreId: store._id,
+  });
+  store.managerId = previousManager._id;
   const reassignmentMocks = installStoreAssignmentMocks({
-    users: [admin, freeManager],
+    users: [admin, previousManager, freeManager],
     stores: [store],
     options: {
-      storeSaveError: new Error("write failure: internal database detail"),
+      storeFindOneAndUpdateError: new Error(
+        "write failure: internal database detail"
+      ),
     },
   });
 
@@ -1959,8 +2282,8 @@ test("HTTP admin store assignment preserves rollback behavior when the manager c
     success: false,
     message: "Unable to complete the store request.",
   });
-  assert.equal(reassignmentMocks.calls.storeSave.length, 1);
-  assert.equal(reassignmentMocks.calls.userUpdateOne.length, 2);
+  assert.equal(reassignmentMocks.calls.storeSave.length, 0);
+  assert.equal(reassignmentMocks.calls.userUpdateOne.length, 4);
   assert.deepEqual(reassignmentMocks.calls.userUpdateOne[0], {
     filter: {
       _id: String(freeManager._id),
@@ -1971,9 +2294,16 @@ test("HTTP admin store assignment preserves rollback behavior when the manager c
     update: { $set: { assignedStoreId: store._id } },
   });
   assert.deepEqual(reassignmentMocks.calls.userUpdateOne[1], {
-    filter: { _id: String(freeManager._id), assignedStoreId: store._id },
+    filter: {
+      _id: String(previousManager._id),
+      role: "store_manager",
+      assignedStoreId: store._id,
+    },
     update: { $set: { assignedStoreId: null } },
   });
+  assert.equal(String(previousManager.assignedStoreId), String(store._id));
+  assert.equal(freeManager.assignedStoreId, null);
+  assert.equal(String(store.managerId), String(previousManager._id));
   const reassignText = JSON.stringify(failedReassignBody);
   assert.ok(!reassignText.includes("write failure"));
   assert.ok(!reassignText.includes("internal database detail"));

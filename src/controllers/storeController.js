@@ -195,6 +195,152 @@ function assertStoreOwnedBy(store, userId) {
   }
 }
 
+function hasStoreAssignment(user, storeId) {
+  return Boolean(user?.assignedStoreId) &&
+    String(user.assignedStoreId) === String(storeId);
+}
+
+function assignmentRollbackError(errors) {
+  const error = new ApiError(
+    500,
+    "Store manager reassignment failed and its rollback could not be verified. Please contact support."
+  );
+  error.cause = errors;
+  return error;
+}
+
+async function releaseManagerAssignment(managerId, storeId) {
+  const result = await User.updateOne(
+    {
+      _id: managerId,
+      role: USER_ROLES.STORE_MANAGER,
+      assignedStoreId: storeId,
+    },
+    { $set: { assignedStoreId: null } }
+  );
+
+  if (result?.modifiedCount === 1) {
+    return;
+  }
+
+  const manager = await User.findById(managerId);
+  if (!manager || !manager.assignedStoreId) {
+    return;
+  }
+
+  throw new Error("The new manager assignment could not be released safely.");
+}
+
+async function restoreManagerAssignment(managerId, storeId) {
+  const manager = await User.findById(managerId);
+  if (!manager || manager.role !== USER_ROLES.STORE_MANAGER) {
+    throw new Error("The previous store manager could not be restored.");
+  }
+
+  if (hasStoreAssignment(manager, storeId)) {
+    return;
+  }
+
+  if (manager.assignedStoreId) {
+    throw new Error(
+      "The previous manager is now assigned to another store; assignment was not overwritten."
+    );
+  }
+
+  const result = await User.updateOne(
+    {
+      _id: managerId,
+      role: USER_ROLES.STORE_MANAGER,
+      assignedStoreId: null,
+    },
+    { $set: { assignedStoreId: storeId } }
+  );
+
+  if (result?.modifiedCount === 1) {
+    return;
+  }
+
+  const latestManager = await User.findById(managerId);
+  if (!hasStoreAssignment(latestManager, storeId)) {
+    throw new Error("The previous store manager could not be restored safely.");
+  }
+}
+
+async function isManagerAssignmentConsistent(
+  storeId,
+  previousManagerId,
+  nextManagerId
+) {
+  const [nextManager, previousManager] = await Promise.all([
+    User.findById(nextManagerId),
+    previousManagerId ? User.findById(previousManagerId) : null,
+  ]);
+
+  return (
+    nextManager?.role === USER_ROLES.STORE_MANAGER &&
+    hasStoreAssignment(nextManager, storeId) &&
+    (!previousManager || !hasStoreAssignment(previousManager, storeId))
+  );
+}
+
+async function recoverFailedStoreReassignment({
+  storeId,
+  previousManagerId,
+  nextManagerId,
+}) {
+  let currentStore;
+  try {
+    currentStore = await Store.findById(storeId);
+  } catch (error) {
+    throw assignmentRollbackError([error]);
+  }
+
+  if (
+    currentStore &&
+    String(currentStore.managerId) === String(nextManagerId)
+  ) {
+    if (
+      await isManagerAssignmentConsistent(
+        storeId,
+        previousManagerId,
+        nextManagerId
+      )
+    ) {
+      return currentStore;
+    }
+
+    throw assignmentRollbackError([
+      new Error("The persisted Store and Manager assignments do not match."),
+    ]);
+  }
+
+  const rollbackErrors = [];
+
+  if (
+    currentStore &&
+    previousManagerId &&
+    String(currentStore.managerId) === String(previousManagerId)
+  ) {
+    try {
+      await restoreManagerAssignment(previousManagerId, storeId);
+    } catch (error) {
+      rollbackErrors.push(error);
+    }
+  }
+
+  try {
+    await releaseManagerAssignment(nextManagerId, storeId);
+  } catch (error) {
+    rollbackErrors.push(error);
+  }
+
+  if (rollbackErrors.length > 0) {
+    throw assignmentRollbackError(rollbackErrors);
+  }
+
+  return null;
+}
+
 /**
  * GET /api/stores
  * Public listing of active stores.
@@ -428,6 +574,20 @@ export async function updateStore(req, res, next) {
       }
     }
 
+    if (managerChanged && previousManagerId) {
+      const previousManager = await User.findById(previousManagerId);
+      if (
+        !previousManager ||
+        previousManager.role !== USER_ROLES.STORE_MANAGER ||
+        !hasStoreAssignment(previousManager, store._id)
+      ) {
+        throw new ApiError(
+          409,
+          "The current store manager assignment has changed. Please refresh and try again."
+        );
+      }
+    }
+
     // A store may only be active while it has a valid, active manager.
     if (updates.isActive === true) {
       if (!nextManagerId) {
@@ -452,8 +612,6 @@ export async function updateStore(req, res, next) {
 
     await store.validate();
 
-    let claimedNewManager = false;
-
     if (managerChanged) {
       const claimResult = await User.updateOne(
         {
@@ -471,31 +629,108 @@ export async function updateStore(req, res, next) {
           "This store manager is already assigned to another store."
         );
       }
-      claimedNewManager = true;
-    }
 
-    try {
-      await store.save();
-    } catch (error) {
-      if (claimedNewManager) {
+      if (previousManagerId) {
+        let releasePreviousResult;
         try {
-          await User.updateOne(
-            { _id: nextManagerId, assignedStoreId: store._id },
+          releasePreviousResult = await User.updateOne(
+            {
+              _id: previousManagerId,
+              role: USER_ROLES.STORE_MANAGER,
+              assignedStoreId: store._id,
+            },
             { $set: { assignedStoreId: null } }
           );
-        } catch {
-          // Best-effort rollback; the original error is reported below.
+        } catch (error) {
+          const rollbackErrors = [];
+          try {
+            await releaseManagerAssignment(nextManagerId, store._id);
+          } catch (rollbackError) {
+            rollbackErrors.push(rollbackError);
+          }
+
+          if (!(error instanceof ApiError)) {
+            try {
+              const currentPreviousManager =
+                await User.findById(previousManagerId);
+              if (!hasStoreAssignment(currentPreviousManager, store._id)) {
+                rollbackErrors.push(
+                  new Error(
+                    "The previous manager assignment could not be confirmed after a database error."
+                  )
+                );
+              }
+            } catch (rollbackError) {
+              rollbackErrors.push(rollbackError);
+            }
+          }
+
+          if (rollbackErrors.length > 0) {
+            throw assignmentRollbackError(rollbackErrors);
+          }
+          throw error;
+        }
+
+        if (releasePreviousResult?.modifiedCount !== 1) {
+          try {
+            await releaseManagerAssignment(nextManagerId, store._id);
+          } catch (error) {
+            throw assignmentRollbackError([error]);
+          }
+          throw new ApiError(
+            409,
+            "The current store manager assignment changed. Please refresh and try again."
+          );
         }
       }
-      throw error;
+
+      const storeUpdate = { managerId: store.managerId };
+      for (const field of Object.keys(updates)) {
+        storeUpdate[field] = store.get(field);
+      }
+
+      let updatedStore;
+      try {
+        updatedStore = await Store.findOneAndUpdate(
+          { _id: storeId, managerId: previousManagerId },
+          { $set: storeUpdate },
+          { new: true, runValidators: true }
+        );
+      } catch (error) {
+        updatedStore = await recoverFailedStoreReassignment({
+          storeId,
+          previousManagerId,
+          nextManagerId,
+        });
+        if (!updatedStore) {
+          throw error;
+        }
+      }
+
+      if (!updatedStore) {
+        updatedStore = await recoverFailedStoreReassignment({
+          storeId,
+          previousManagerId,
+          nextManagerId,
+        });
+        if (!updatedStore) {
+          throw new ApiError(
+            409,
+            "The Store assignment changed before it could be updated. Please refresh and try again."
+          );
+        }
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: "Store updated successfully.",
+        data: {
+          store: updatedStore.toPublicJSON(),
+        },
+      });
     }
 
-    if (managerChanged && previousManagerId) {
-      await User.updateOne(
-        { _id: previousManagerId, assignedStoreId: store._id },
-        { $set: { assignedStoreId: null } }
-      );
-    }
+    await store.save();
 
     return res.status(200).json({
       success: true,

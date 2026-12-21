@@ -23,6 +23,7 @@ const originals = {
   storeFind: Store.find,
   storeFindById: Store.findById,
   storeFindOne: Store.findOne,
+  storeFindOneAndUpdate: Store.findOneAndUpdate,
   storeSave: Store.prototype.save,
   storeDeleteOne: Store.deleteOne,
   userFindById: User.findById,
@@ -33,6 +34,7 @@ test.afterEach(() => {
   Store.find = originals.storeFind;
   Store.findById = originals.storeFindById;
   Store.findOne = originals.storeFindOne;
+  Store.findOneAndUpdate = originals.storeFindOneAndUpdate;
   Store.prototype.save = originals.storeSave;
   Store.deleteOne = originals.storeDeleteOne;
   User.findById = originals.userFindById;
@@ -704,20 +706,39 @@ test("admin updates basic store fields", async () => {
 
 test("admin reassignment synchronizes both new and previous managers", async () => {
   const previousManagerId = oid();
+  const previousManager = makeManager({
+    _id: previousManagerId,
+    assignedStoreId: null,
+  });
   const nextManager = makeManager();
   const store = makeStoreDoc({ managerId: previousManagerId });
-  const saved = [];
+  previousManager.assignedStoreId = store._id;
   const userUpdates = [];
+  let atomicStoreUpdate;
 
   Store.findById = async () => store;
-  Store.prototype.save = async function () {
-    saved.push(this);
-    return this;
+  Store.findOneAndUpdate = async (filter, update, options) => {
+    atomicStoreUpdate = { filter, update, options };
+    Object.assign(store, update.$set);
+    return store;
   };
-  User.findById = async (id) =>
-    String(id) === String(nextManager._id) ? nextManager : null;
+  User.findById = async (id) => {
+    if (String(id) === String(nextManager._id)) return nextManager;
+    if (String(id) === String(previousManager._id)) return previousManager;
+    return null;
+  };
   User.updateOne = async (filter, update) => {
     userUpdates.push({ filter, update });
+    const user = [previousManager, nextManager].find(
+      (entry) =>
+        String(entry._id) === String(filter._id) &&
+        (!filter.role || entry.role === filter.role) &&
+        (filter.assignedStoreId === undefined ||
+          String(entry.assignedStoreId ?? "") ===
+            String(filter.assignedStoreId ?? ""))
+    );
+    if (!user) return { matchedCount: 0, modifiedCount: 0 };
+    Object.assign(user, update.$set);
     return { matchedCount: 1, modifiedCount: 1 };
   };
 
@@ -728,9 +749,22 @@ test("admin reassignment synchronizes both new and previous managers", async () 
 
   assert.equal(nextError, undefined);
   assert.equal(res.statusCode, 200);
-  assert.equal(saved.length, 1);
+  assert.equal(previousManager.assignedStoreId, null);
+  assert.equal(String(nextManager.assignedStoreId), String(store._id));
   assert.equal(String(store.managerId), String(nextManager._id));
   assert.equal(res.body.data.store.managerId, String(nextManager._id));
+  assert.deepEqual(atomicStoreUpdate.filter, {
+    _id: String(store._id),
+    managerId: String(previousManagerId),
+  });
+  assert.equal(
+    String(atomicStoreUpdate.update.$set.managerId),
+    String(nextManager._id)
+  );
+  assert.deepEqual(atomicStoreUpdate.options, {
+    new: true,
+    runValidators: true,
+  });
 
   assert.equal(userUpdates.length, 2);
 
@@ -747,6 +781,7 @@ test("admin reassignment synchronizes both new and previous managers", async () 
   assert.deepEqual(userUpdates[1], {
     filter: {
       _id: String(previousManagerId),
+      role: "store_manager",
       assignedStoreId: store._id,
     },
     update: { $set: { assignedStoreId: null } },
@@ -887,19 +922,44 @@ test("admin reactivation requires a valid active manager", async () => {
   assert.equal(inactiveStoreAgain.isActive, false);
 });
 
-test("admin update rolls back a claimed new manager when saving the store fails", async () => {
+test("admin update restores both manager assignments when the Store write fails", async () => {
   const previousManagerId = oid();
   const nextManager = makeManager();
   const store = makeStoreDoc({ managerId: previousManagerId });
+  const previousManager = makeManager({
+    _id: previousManagerId,
+    assignedStoreId: store._id,
+  });
+  const persistedStore = makeStoreDoc({
+    _id: store._id,
+    managerId: previousManagerId,
+  });
   const userUpdates = [];
+  let storeLookupCount = 0;
 
-  Store.findById = async () => store;
-  Store.prototype.save = async function () {
+  Store.findById = async () => {
+    storeLookupCount += 1;
+    return storeLookupCount === 1 ? store : persistedStore;
+  };
+  Store.findOneAndUpdate = async () => {
     throw new Error("write failure");
   };
-  User.findById = async () => nextManager;
+  User.findById = async (id) => {
+    if (String(id) === String(nextManager._id)) return nextManager;
+    if (String(id) === String(previousManager._id)) return previousManager;
+    return null;
+  };
   User.updateOne = async (filter, update) => {
     userUpdates.push({ filter, update });
+    const user = [previousManager, nextManager].find(
+      (entry) =>
+        String(entry._id) === String(filter._id) &&
+        entry.role === filter.role &&
+        String(entry.assignedStoreId ?? "") ===
+          String(filter.assignedStoreId ?? "")
+    );
+    if (!user) return { matchedCount: 0, modifiedCount: 0 };
+    Object.assign(user, update.$set);
     return { matchedCount: 1, modifiedCount: 1 };
   };
 
@@ -910,11 +970,26 @@ test("admin update rolls back a claimed new manager when saving the store fails"
 
   assert.equal(nextError.statusCode, 500);
   assert.doesNotMatch(nextError.message, /write failure/);
-  assert.equal(userUpdates.length, 2);
-  assert.deepEqual(userUpdates[1], {
-    filter: { _id: String(nextManager._id), assignedStoreId: store._id },
+  assert.equal(userUpdates.length, 4);
+  assert.deepEqual(userUpdates[2], {
+    filter: {
+      _id: String(previousManager._id),
+      role: "store_manager",
+      assignedStoreId: null,
+    },
+    update: { $set: { assignedStoreId: String(store._id) } },
+  });
+  assert.deepEqual(userUpdates[3], {
+    filter: {
+      _id: String(nextManager._id),
+      role: "store_manager",
+      assignedStoreId: String(store._id),
+    },
     update: { $set: { assignedStoreId: null } },
   });
+  assert.equal(String(previousManager.assignedStoreId), String(store._id));
+  assert.equal(nextManager.assignedStoreId, null);
+  assert.equal(String(persistedStore.managerId), String(previousManager._id));
 });
 
 test("admin update rejects invalid profile data before saving", async () => {
