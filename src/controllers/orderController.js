@@ -5,10 +5,13 @@ import Order, {
   ORDER_STATUSES,
   ORDER_STATUS_VALUES,
   PAYMENT_METHODS,
+  PAYMENT_METHOD_VALUES,
   PAYMENT_STATUSES,
+  PAYMENT_STATUS_VALUES,
 } from "../models/Order.js";
 import Product from "../models/Product.js";
 import Store from "../models/Store.js";
+import User from "../models/User.js";
 import ApiError from "../utils/ApiError.js";
 import { getDeliveryFee } from "../config/orderConfig.js";
 
@@ -19,7 +22,19 @@ const CREATE_ORDER_FIELDS = Object.freeze(["paymentMethod", "deliveryInfo"]);
 const DELIVERY_INFO_FIELDS = Object.freeze(["name", "phone", "address"]);
 const LIST_QUERY_FIELDS = Object.freeze(["page", "limit"]);
 const MANAGER_LIST_QUERY_FIELDS = Object.freeze(["page", "limit", "status"]);
+const ADMIN_LIST_QUERY_FIELDS = Object.freeze([
+  "page",
+  "limit",
+  "status",
+  "paymentStatus",
+  "paymentMethod",
+  "storeId",
+  "customerId",
+]);
 const STATUS_UPDATE_FIELDS = Object.freeze(["status"]);
+// Explicit projection for Customer summaries. Sensitive auth fields are never
+// selected or serialized by admin order monitoring endpoints.
+const CUSTOMER_SUMMARY_PROJECTION = "name email phone isActive";
 
 // Statuses a store manager may transition to from each current order status.
 // Terminal states (delivered, cancelled) have no outgoing transitions.
@@ -260,6 +275,59 @@ function parseManagerOrderListQuery(query) {
   return { page, limit, status };
 }
 
+function validateEnumFilter(value, allowedValues, fieldName) {
+  if (typeof value !== "string" || !allowedValues.includes(value)) {
+    throw new ApiError(
+      400,
+      `Invalid ${fieldName}. ${fieldName} must be one of: ${allowedValues.join(", ")}.`
+    );
+  }
+
+  return value;
+}
+
+/**
+ * Parse and validate admin order monitoring query parameters. Only the
+ * whitelisted filters are accepted, and every value is validated before any
+ * database query is built. Client-supplied operators or objects are rejected.
+ */
+function parseAdminOrderListQuery(query) {
+  const { page, limit } = parsePagination(query, ADMIN_LIST_QUERY_FIELDS);
+
+  return {
+    page,
+    limit,
+    status:
+      query.status === undefined
+        ? null
+        : validateEnumFilter(query.status, ORDER_STATUS_VALUES, "status"),
+    paymentStatus:
+      query.paymentStatus === undefined
+        ? null
+        : validateEnumFilter(
+            query.paymentStatus,
+            PAYMENT_STATUS_VALUES,
+            "paymentStatus"
+          ),
+    paymentMethod:
+      query.paymentMethod === undefined
+        ? null
+        : validateEnumFilter(
+            query.paymentMethod,
+            PAYMENT_METHOD_VALUES,
+            "paymentMethod"
+          ),
+    storeId:
+      query.storeId === undefined
+        ? null
+        : requireObjectId(query.storeId, "storeId"),
+    customerId:
+      query.customerId === undefined
+        ? null
+        : requireObjectId(query.customerId, "customerId"),
+  };
+}
+
 function isDuplicateOrderNumberError(error) {
   return (
     error?.code === 11000 &&
@@ -337,10 +405,29 @@ function serializeStoreSummary(store) {
   };
 }
 
+function serializeCustomerSummary(customer) {
+  if (!customer) return null;
+
+  return {
+    id: String(customer._id),
+    name: customer.name,
+    email: customer.email,
+    phone: customer.phone ?? null,
+    isActive: customer.isActive,
+  };
+}
+
 function serializeOrderForResponse(order, store) {
   return {
     ...order.toPublicJSON(),
     store: serializeStoreSummary(store),
+  };
+}
+
+function serializeAdminOrderDetails(order, store, customer) {
+  return {
+    ...serializeOrderForResponse(order, store),
+    customer: serializeCustomerSummary(customer),
   };
 }
 
@@ -360,6 +447,37 @@ function buildOrderSummary(order, store) {
     status: data.status,
     paymentMethod: data.paymentMethod,
     paymentStatus: data.paymentStatus,
+    totalAmount: data.totalAmount,
+    itemCount,
+    createdAt: data.createdAt,
+    updatedAt: data.updatedAt,
+  };
+}
+
+function buildAdminOrderSummary(order, store, customer) {
+  const data = order.toPublicJSON();
+  const itemCount = data.items.reduce(
+    (total, item) =>
+      total + (Number.isSafeInteger(item.quantity) ? item.quantity : 0),
+    0
+  );
+
+  return {
+    id: data.id,
+    orderNumber: data.orderNumber,
+    orderDate: data.createdAt,
+    storeId: data.storeId,
+    storeName: store?.name ?? null,
+    store: serializeStoreSummary(store),
+    customerId: data.customerId,
+    customerName: customer?.name ?? null,
+    customer: serializeCustomerSummary(customer),
+    status: data.status,
+    paymentMethod: data.paymentMethod,
+    paymentStatus: data.paymentStatus,
+    subtotal: data.subtotal,
+    discountAmount: data.discountAmount,
+    deliveryFee: data.deliveryFee,
     totalAmount: data.totalAmount,
     itemCount,
     createdAt: data.createdAt,
@@ -1164,6 +1282,134 @@ export async function updateStoreOrderStatus(req, res, next) {
       message: "Order status updated successfully.",
       data: {
         order: serializeOrderForResponse(updatedOrder, store),
+      },
+    });
+  } catch (error) {
+    return next(mapOrderError(error));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Admin order monitoring endpoints (route-level authenticate + admin guard)
+// ---------------------------------------------------------------------------
+
+/**
+ * GET /api/admin/orders
+ * Read-only, newest-first order monitoring list across all stores with
+ * validated pagination and filters. No records are modified.
+ */
+export async function getAdminOrders(req, res, next) {
+  try {
+    const {
+      page,
+      limit,
+      status,
+      paymentStatus,
+      paymentMethod,
+      storeId,
+      customerId,
+    } = parseAdminOrderListQuery(getQuery(req));
+    const skip = (page - 1) * limit;
+    const filter = {};
+
+    if (status) {
+      filter.status = status;
+    }
+    if (paymentStatus) {
+      filter.paymentStatus = paymentStatus;
+    }
+    if (paymentMethod) {
+      filter.paymentMethod = paymentMethod;
+    }
+    if (storeId) {
+      filter.storeId = storeId;
+    }
+    if (customerId) {
+      filter.customerId = customerId;
+    }
+
+    const [orders, total] = await Promise.all([
+      Order.find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip(skip)
+        .limit(limit),
+      Order.countDocuments(filter),
+    ]);
+
+    const orderList = orders || [];
+    const storeIds = [
+      ...new Set(
+        orderList
+          .map((order) => (order.storeId ? String(order.storeId) : ""))
+          .filter(Boolean)
+      ),
+    ];
+    const customerIds = [
+      ...new Set(
+        orderList
+          .map((order) => (order.customerId ? String(order.customerId) : ""))
+          .filter(Boolean)
+      ),
+    ];
+
+    const [stores, customers] = await Promise.all([
+      storeIds.length > 0
+        ? Store.find({ _id: { $in: storeIds } })
+        : [],
+      customerIds.length > 0
+        ? User.find({ _id: { $in: customerIds } }, CUSTOMER_SUMMARY_PROJECTION)
+        : [],
+    ]);
+
+    const storesById = new Map(
+      (stores || []).map((store) => [String(store._id), store])
+    );
+    const customersById = new Map(
+      (customers || []).map((customer) => [String(customer._id), customer])
+    );
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        orders: orderList.map((order) =>
+          buildAdminOrderSummary(
+            order,
+            storesById.get(String(order.storeId)) ?? null,
+            customersById.get(String(order.customerId)) ?? null
+          )
+        ),
+        pagination: buildPaginationMeta(page, limit, total),
+      },
+    });
+  } catch (error) {
+    return next(mapOrderError(error));
+  }
+}
+
+/**
+ * GET /api/admin/orders/:id
+ * Read-only full details of one order from any store, enriched with safe
+ * Store and Customer summaries. No records are modified.
+ */
+export async function getAdminOrderDetails(req, res, next) {
+  try {
+    const orderId = requireObjectId(req.params?.id, "orderId");
+    const order = await Order.findById(orderId);
+    if (!order) {
+      throw new ApiError(404, "Order not found.");
+    }
+
+    const [store, customer] = await Promise.all([
+      order.storeId ? Store.findById(String(order.storeId)) : null,
+      order.customerId
+        ? User.findById(String(order.customerId), CUSTOMER_SUMMARY_PROJECTION)
+        : null,
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        order: serializeAdminOrderDetails(order, store, customer),
       },
     });
   } catch (error) {
