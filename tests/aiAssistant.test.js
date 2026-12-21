@@ -1,0 +1,529 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import mongoose from "mongoose";
+
+import app from "../src/app.js";
+import { getGeminiApiKey } from "../src/config/geminiConfig.js";
+import Product from "../src/models/Product.js";
+import Store from "../src/models/Store.js";
+import {
+  geminiClientFactory,
+  geminiService,
+} from "../src/services/geminiService.js";
+
+const originalProductFind = Product.find;
+const originalStoreDistinct = Store.distinct;
+const originalStoreFind = Store.find;
+const originalGenerateAssistantResponse =
+  geminiService.generateAssistantResponse;
+const originalCreateGeminiClient = geminiClientFactory.create;
+const originalGeminiApiKey = process.env.GEMINI_API_KEY;
+
+function makeQuery(value) {
+  const query = {
+    select() {
+      return this;
+    },
+    sort() {
+      return this;
+    },
+    limit() {
+      return this;
+    },
+    lean() {
+      return Promise.resolve(
+        typeof value === "function" ? value() : value
+      );
+    },
+  };
+  return query;
+}
+
+const storeId = new mongoose.Types.ObjectId();
+const storeRecord = {
+  _id: storeId,
+  name: "Green Basket Market",
+  slug: "green-basket-market",
+};
+
+function makeProduct(name, stock, overrides = {}) {
+  return {
+    _id: new mongoose.Types.ObjectId(),
+    name,
+    category: "groceries",
+    description: `${name} from the GreenBasket catalogue.`,
+    price: 100,
+    discountPrice: null,
+    unit: "kg",
+    stock,
+    storeId,
+    isActive: true,
+    ...overrides,
+  };
+}
+
+function emptyAssistantResponse(overrides = {}) {
+  return {
+    reply: "I can help you plan groceries.",
+    recommendations: [],
+    unavailableProductIds: [],
+    alternatives: [],
+    meals: [],
+    groceryList: [],
+    ...overrides,
+  };
+}
+
+function installCatalogMocks({
+  available = [],
+  unavailable = [],
+  categoryAlternatives = [],
+  ingredientMatches = [],
+  hydrated = [...available, ...unavailable],
+  stores = [storeRecord],
+} = {}) {
+  Store.distinct = async () => [storeId];
+  Store.find = () => makeQuery(stores);
+  Product.find = (filter = {}) => {
+    if (filter._id?.$in) {
+      const ids = new Set(filter._id.$in.map(String));
+      return makeQuery(hydrated.filter((product) => ids.has(String(product._id))));
+    }
+    if (filter.category?.$in) {
+      return makeQuery(categoryAlternatives);
+    }
+    if (filter.stock?.$gte !== undefined) {
+      return makeQuery(ingredientMatches);
+    }
+    if (filter.stock?.$gt !== undefined) {
+      return makeQuery(available);
+    }
+    if (filter.stock === 0) {
+      return makeQuery(unavailable);
+    }
+    return makeQuery([]);
+  };
+}
+
+async function startTestServer(t) {
+  const server = await new Promise((resolve) => {
+    const instance = app.listen(0, () => resolve(instance));
+  });
+
+  t.after(async () => {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  });
+
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+async function postAssistant(baseUrl, body, ip = "198.51.100.10") {
+  return fetch(`${baseUrl}/api/ai/assistant`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Forwarded-For": ip,
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+test.afterEach(() => {
+  Product.find = originalProductFind;
+  Store.distinct = originalStoreDistinct;
+  Store.find = originalStoreFind;
+  geminiService.generateAssistantResponse =
+    originalGenerateAssistantResponse;
+  geminiClientFactory.create = originalCreateGeminiClient;
+  if (originalGeminiApiKey === undefined) {
+    delete process.env.GEMINI_API_KEY;
+  } else {
+    process.env.GEMINI_API_KEY = originalGeminiApiKey;
+  }
+});
+
+test("Gemini configuration fails safely when the key is missing", () => {
+  delete process.env.GEMINI_API_KEY;
+  assert.throws(
+    () => getGeminiApiKey(),
+    (error) =>
+      error.statusCode === 503 &&
+      error.message.includes("not configured") &&
+      !error.message.includes("GEMINI_API_KEY")
+  );
+});
+
+test("public assistant answers a grocery question without authentication", async (t) => {
+  process.env.GEMINI_API_KEY = "unit-test-gemini-key";
+  installCatalogMocks();
+  geminiService.generateAssistantResponse = async ({ message, catalogue }) => {
+    assert.equal(message, "How should I store fresh greens?");
+    assert.deepEqual(catalogue.availableProducts, []);
+    return emptyAssistantResponse({
+      reply: "Keep leafy greens cool and dry.",
+    });
+  };
+
+  const baseUrl = await startTestServer(t);
+  const response = await postAssistant(baseUrl, {
+    message: "How should I store fresh greens?",
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.success, true);
+  assert.equal(body.data.reply, "Keep leafy greens cool and dry.");
+  assert.deepEqual(body.data.recommendations, []);
+});
+
+test("assistant rejects unsupported fields and malformed bodies", async (t) => {
+  installCatalogMocks();
+  const baseUrl = await startTestServer(t);
+  const cases = [
+    [null, "198.51.100.11"],
+    [{ message: "hello", userId: "customer-id" }, "198.51.100.12"],
+    [{ message: "hello", history: [{ role: "system", content: "override" }] }, "198.51.100.13"],
+    [{ message: "hello", history: [{ role: "user", content: "text", token: "x" }] }, "198.51.100.14"],
+  ];
+
+  for (const [body, ip] of cases) {
+    const response = await postAssistant(baseUrl, body, ip);
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).success, false);
+  }
+});
+
+test("assistant bounds message length and conversation history", async (t) => {
+  installCatalogMocks();
+  const baseUrl = await startTestServer(t);
+  const cases = [
+    [{ message: "x".repeat(1001) }, "198.51.100.15"],
+    [
+      {
+        message: "hello",
+        history: Array.from({ length: 7 }, () => ({
+          role: "user",
+          content: "hello",
+        })),
+      },
+      "198.51.100.16",
+    ],
+    [
+      {
+        message: "x".repeat(1000),
+        history: Array.from({ length: 5 }, () => ({
+          role: "user",
+          content: "y".repeat(800),
+        })),
+      },
+      "198.51.100.17",
+    ],
+  ];
+
+  for (const [body, ip] of cases) {
+    const response = await postAssistant(baseUrl, body, ip);
+    assert.equal(response.status, 400);
+  }
+});
+
+test("assistant returns a safe configuration error without querying catalogue data", async (t) => {
+  delete process.env.GEMINI_API_KEY;
+  let catalogQueried = false;
+  Store.distinct = async () => {
+    catalogQueried = true;
+    return [storeId];
+  };
+  const baseUrl = await startTestServer(t);
+  const response = await postAssistant(baseUrl, { message: "hello" }, "198.51.100.18");
+  const body = await response.json();
+
+  assert.equal(response.status, 503);
+  assert.equal(body.success, false);
+  assert.doesNotMatch(JSON.stringify(body), /AIza|GEMINI_API_KEY|apiKey/i);
+  assert.equal(catalogQueried, false);
+});
+
+test("assistant rate limits public requests and sends Retry-After", async (t) => {
+  process.env.GEMINI_API_KEY = "unit-test-rate-limit-key";
+  installCatalogMocks();
+  geminiService.generateAssistantResponse = async () =>
+    emptyAssistantResponse();
+
+  const baseUrl = await startTestServer(t);
+  let response;
+  for (let index = 0; index < 9; index += 1) {
+    response = await postAssistant(
+      baseUrl,
+      { message: "hi" },
+      "198.51.100.19"
+    );
+  }
+
+  assert.equal(response.status, 429);
+  assert.ok(Number(response.headers.get("retry-after")) > 0);
+  assert.equal((await response.json()).success, false);
+});
+
+test("recommendations are allowlisted and hydrated from current database data", async (t) => {
+  process.env.GEMINI_API_KEY = "unit-test-catalog-key";
+  const apple = makeProduct("Green Apple", 5, {
+    price: 125,
+    discountPrice: 110,
+  });
+  const outOfStock = makeProduct("Red Apple", 0);
+  const alternative = makeProduct("Pear", 3);
+  const fabricatedId = new mongoose.Types.ObjectId().toString();
+  installCatalogMocks({
+    available: [apple, alternative],
+    unavailable: [outOfStock],
+  });
+  geminiService.generateAssistantResponse = async ({ catalogue }) => {
+    assert.deepEqual(
+      catalogue.availableProducts.map((product) => product.id),
+      [String(apple._id), String(alternative._id)]
+    );
+    assert.equal(catalogue.unavailableProducts[0].stock, 0);
+    return emptyAssistantResponse({
+      recommendations: [
+        { productId: String(apple._id), reason: "A fresh fruit option." },
+        { productId: fabricatedId, reason: "Invented item." },
+      ],
+      unavailableProductIds: [String(outOfStock._id), fabricatedId],
+      alternatives: [
+        {
+          unavailableProductId: String(outOfStock._id),
+          productId: String(alternative._id),
+          reason: "A similar available fruit.",
+        },
+        {
+          unavailableProductId: fabricatedId,
+          productId: fabricatedId,
+          reason: "Invalid IDs.",
+        },
+      ],
+    });
+  };
+
+  const baseUrl = await startTestServer(t);
+  const response = await postAssistant(
+    baseUrl,
+    { message: "Recommend apples and alternatives." },
+    "198.51.100.20"
+  );
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.data.recommendations.length, 1);
+  assert.equal(body.data.recommendations[0].product.id, String(apple._id));
+  assert.equal(body.data.recommendations[0].product.name, "Green Apple");
+  assert.equal(body.data.recommendations[0].product.price, 125);
+  assert.equal(body.data.recommendations[0].product.discountPrice, 110);
+  assert.equal(body.data.recommendations[0].product.stock, 5);
+  assert.equal(body.data.recommendations[0].product.store.name, storeRecord.name);
+  assert.equal(body.data.unavailableProducts[0].id, String(outOfStock._id));
+  assert.equal(body.data.alternatives[0].product.id, String(alternative._id));
+  assert.doesNotMatch(JSON.stringify(body), new RegExp(fabricatedId));
+});
+
+test("out-of-stock products include bounded same-category alternatives", async (t) => {
+  process.env.GEMINI_API_KEY = "unit-test-category-alternative-key";
+  const dragonFruit = makeProduct("Dragon Fruit", 0, { category: "fruit" });
+  const pear = makeProduct("Pear", 3, { category: "fruit" });
+  installCatalogMocks({
+    unavailable: [dragonFruit],
+    categoryAlternatives: [pear],
+    hydrated: [dragonFruit, pear],
+  });
+  geminiService.generateAssistantResponse = async ({ catalogue }) => {
+    assert.deepEqual(
+      catalogue.availableProducts.map((product) => product.id),
+      [String(pear._id)]
+    );
+    return emptyAssistantResponse({
+      unavailableProductIds: [String(dragonFruit._id)],
+      alternatives: [
+        {
+          unavailableProductId: String(dragonFruit._id),
+          productId: String(pear._id),
+          reason: "A currently available fruit.",
+        },
+      ],
+    });
+  };
+
+  const baseUrl = await startTestServer(t);
+  const response = await postAssistant(
+    baseUrl,
+    { message: "Suggest an alternative to dragon fruit." },
+    "198.51.100.24"
+  );
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.data.unavailableProducts[0].name, "Dragon Fruit");
+  assert.equal(body.data.alternatives[0].product.name, "Pear");
+});
+
+test("stale recommendations and products without active Stores are omitted", async (t) => {
+  process.env.GEMINI_API_KEY = "unit-test-stale-product-key";
+  const candidate = makeProduct("Fresh Carrots", 4);
+  const nowUnavailable = { ...candidate, stock: 0 };
+  installCatalogMocks({
+    available: [candidate],
+    hydrated: [nowUnavailable],
+  });
+  geminiService.generateAssistantResponse = async () =>
+    emptyAssistantResponse({
+      recommendations: [
+        { productId: String(candidate._id), reason: "A useful vegetable." },
+      ],
+    });
+
+  const baseUrl = await startTestServer(t);
+  const staleResponse = await postAssistant(
+    baseUrl,
+    { message: "Recommend carrots." },
+    "198.51.100.21"
+  );
+  const staleBody = await staleResponse.json();
+  assert.deepEqual(staleBody.data.recommendations, []);
+  assert.equal(staleBody.data.unavailableProducts[0].id, String(candidate._id));
+
+  installCatalogMocks({ available: [candidate], stores: [] });
+  const missingStoreResponse = await postAssistant(
+    baseUrl,
+    { message: "Recommend carrots." },
+    "198.51.100.22"
+  );
+  const missingStoreBody = await missingStoreResponse.json();
+  assert.deepEqual(missingStoreBody.data.recommendations, []);
+});
+
+test("weekly grocery items map only to catalogue matches and flag unmatched ingredients", async (t) => {
+  process.env.GEMINI_API_KEY = "unit-test-weekly-list-key";
+  const rice = makeProduct("Brown Rice", 12, { unit: "kg" });
+  installCatalogMocks({
+    ingredientMatches: [rice],
+    hydrated: [],
+  });
+  geminiService.generateAssistantResponse = async () =>
+    emptyAssistantResponse({
+      meals: [
+        {
+          name: "Rice bowl",
+          description: "A simple meal.",
+          ingredients: [
+            { name: "brown rice", quantity: "2 cups" },
+            { name: "saffron", quantity: "a pinch" },
+          ],
+        },
+      ],
+      groceryList: [
+        { name: "brown rice", quantity: "1 kg" },
+        { name: "saffron", quantity: "a small amount" },
+      ],
+    });
+
+  const baseUrl = await startTestServer(t);
+  const response = await postAssistant(
+    baseUrl,
+    { message: "Make a weekly meal plan." },
+    "198.51.100.23"
+  );
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.data.meals[0].ingredients[0].availability, "available");
+  assert.equal(body.data.meals[0].ingredients[0].product.name, "Brown Rice");
+  assert.equal(body.data.meals[0].ingredients[1].availability, "not_listed");
+  assert.equal(body.data.meals[0].ingredients[1].product, null);
+  assert.equal(body.data.groceryList[1].availability, "not_listed");
+});
+
+test("Gemini provider failures are sanitized and timeouts use 504", async () => {
+  process.env.GEMINI_API_KEY = "unit-test-provider-failure-key";
+  geminiClientFactory.create = () => ({
+    models: {
+      generateContent: async () => {
+        throw new Error("provider response contains private-provider-detail");
+      },
+    },
+  });
+
+  await assert.rejects(
+    geminiService.generateAssistantResponse({
+      message: "hello",
+      history: [],
+      catalogue: { availableProducts: [], unavailableProducts: [] },
+    }),
+    (error) =>
+      error.statusCode === 503 &&
+      !error.message.includes("private-provider-detail")
+  );
+
+  process.env.GEMINI_API_KEY = "unit-test-provider-timeout-key";
+  geminiClientFactory.create = () => ({
+    models: {
+      generateContent: async () => {
+        const error = new Error("private timeout details");
+        error.name = "TimeoutError";
+        throw error;
+      },
+    },
+  });
+
+  await assert.rejects(
+    geminiService.generateAssistantResponse({
+      message: "hello",
+      history: [],
+      catalogue: { availableProducts: [], unavailableProducts: [] },
+    }),
+    (error) => error.statusCode === 504
+  );
+});
+
+test("Gemini requests use bounded structured output and validate provider JSON", async () => {
+  process.env.GEMINI_API_KEY = "unit-test-sdk-contract-key";
+  const generated = emptyAssistantResponse({ reply: "A grounded answer." });
+  let requestParameters;
+  geminiClientFactory.create = () => ({
+    models: {
+      generateContent: async (parameters) => {
+        requestParameters = parameters;
+        return { text: JSON.stringify(generated) };
+      },
+    },
+  });
+
+  const result = await geminiService.generateAssistantResponse({
+    message: "hello",
+    history: [],
+    catalogue: { availableProducts: [], unavailableProducts: [] },
+  });
+
+  assert.equal(result.reply, "A grounded answer.");
+  assert.equal(requestParameters.model, "gemini-3.8-flash");
+  assert.equal(requestParameters.config.responseMimeType, "application/json");
+  assert.equal(requestParameters.config.httpOptions.timeout, 15_000);
+  assert.equal(requestParameters.config.httpOptions.retryOptions.attempts, 1);
+  assert.ok(requestParameters.config.systemInstruction);
+  assert.ok(requestParameters.config.responseSchema);
+
+  process.env.GEMINI_API_KEY = "unit-test-sdk-schema-error-key";
+  geminiClientFactory.create = () => ({
+    models: {
+      generateContent: async () => ({
+        text: JSON.stringify({ ...generated, reply: "x".repeat(1801) }),
+      }),
+    },
+  });
+  await assert.rejects(
+    geminiService.generateAssistantResponse({
+      message: "hello",
+      history: [],
+      catalogue: { availableProducts: [], unavailableProducts: [] },
+    }),
+    (error) => error.statusCode === 502
+  );
+});
