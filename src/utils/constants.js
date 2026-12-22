@@ -22,6 +22,7 @@ export const OAUTH_STATE_COOKIE = "gb_oauth_state";
 export const BCRYPT_SALT_ROUNDS = 12;
 export const MIN_PASSWORD_LENGTH = 6;
 export const MAX_ACTIVE_REFRESH_TOKENS = 5;
+export const PASSWORD_RESET_TOKEN_TTL_MS = 30 * 60 * 1000;
 
 // How long each rotated refresh token is remembered so that a delayed or
 // in-flight duplicate request (two tabs, a retry, a prefetch) is recognised as

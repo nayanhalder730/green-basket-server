@@ -1,5 +1,7 @@
 import { Router } from "express";
+import { createHash } from "node:crypto";
 import {
+  forgotPassword,
   getMe,
   googleAuthCallback,
   googleAuthStart,
@@ -7,11 +9,18 @@ import {
   logout,
   refresh,
   register,
+  resetPassword,
 } from "../controllers/authController.js";
 import { authenticate } from "../middleware/authMiddleware.js";
 import { createRateLimiter } from "../middleware/rateLimitMiddleware.js";
 
 const router = Router();
+
+function hashRateLimitValue(value) {
+  return createHash("sha256")
+    .update(String(value || ""))
+    .digest("hex");
+}
 
 const registerLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000,
@@ -37,6 +46,36 @@ const googleAuthLimiter = createRateLimiter({
   message: "Too many Google authentication attempts. Please try again later.",
 });
 
+const forgotPasswordIpLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  message: "Too many password reset requests. Please try again later.",
+});
+
+const forgotPasswordEmailLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 3,
+  message: "Too many password reset requests for this email. Please try again later.",
+  keyGenerator: (req) =>
+    `forgot-email:${hashRateLimitValue(
+      String(req.body?.email || "").trim().toLowerCase()
+    )}`,
+});
+
+const resetPasswordIpLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: "Too many password reset attempts. Please try again later.",
+});
+
+const resetPasswordTokenLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  message: "Too many password reset attempts for this link. Please try again later.",
+  keyGenerator: (req) =>
+    `reset-token:${hashRateLimitValue(String(req.body?.token || "").trim())}`,
+});
+
 router.post("/register", registerLimiter, register);
 router.post("/login", loginLimiter, login);
 router.post("/refresh", refreshLimiter, refresh);
@@ -44,5 +83,17 @@ router.post("/logout", logout);
 router.get("/me", authenticate, getMe);
 router.get("/google", googleAuthLimiter, googleAuthStart);
 router.get("/google/callback", googleAuthLimiter, googleAuthCallback);
+router.post(
+  "/forgot-password",
+  forgotPasswordIpLimiter,
+  forgotPasswordEmailLimiter,
+  forgotPassword
+);
+router.post(
+  "/reset-password",
+  resetPasswordIpLimiter,
+  resetPasswordTokenLimiter,
+  resetPassword
+);
 
 export default router;

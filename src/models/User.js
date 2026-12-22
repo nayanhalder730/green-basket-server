@@ -50,6 +50,9 @@ const rotatedRefreshTokenSchema = new mongoose.Schema(
 
 function sanitizeUserTransform(_doc, ret) {
   delete ret.passwordHash;
+  delete ret.passwordResetTokenHash;
+  delete ret.passwordResetExpiresAt;
+  delete ret.passwordChangedAt;
   delete ret.refreshTokens;
   delete ret.recentRefreshRotations;
   delete ret.__v;
@@ -75,6 +78,21 @@ const userSchema = new mongoose.Schema(
     },
     passwordHash: {
       type: String,
+      default: null,
+      select: false,
+    },
+    passwordResetTokenHash: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    passwordResetExpiresAt: {
+      type: Date,
+      default: null,
+      select: false,
+    },
+    passwordChangedAt: {
+      type: Date,
       default: null,
       select: false,
     },

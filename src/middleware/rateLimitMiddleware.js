@@ -5,12 +5,18 @@ export function createRateLimiter({
   windowMs = 15 * 60 * 1000,
   max = 20,
   message = "Too many requests. Please try again later.",
+  keyGenerator,
 } = {}) {
   const hits = new Map();
 
   return (req, res, next) => {
     const now = Date.now();
-    const key = req.ip || req.socket?.remoteAddress || "unknown";
+    const fallbackKey = req.ip || req.socket?.remoteAddress || "unknown";
+    const requestedKey = keyGenerator ? keyGenerator(req) : fallbackKey;
+    const key =
+      typeof requestedKey === "string" && requestedKey.length > 0
+        ? requestedKey
+        : fallbackKey;
 
     // Prune expired entries occasionally to bound memory usage.
     if (hits.size > 5000) {

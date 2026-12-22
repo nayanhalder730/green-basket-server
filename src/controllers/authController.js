@@ -1,3 +1,4 @@
+import bcrypt from "bcryptjs";
 import crypto from "node:crypto";
 import User from "../models/User.js";
 import ApiError from "../utils/ApiError.js";
@@ -18,15 +19,28 @@ import {
 } from "../services/googleAuthService.js";
 import {
   AUTH_PROVIDERS,
+  BCRYPT_SALT_ROUNDS,
   MAX_ACTIVE_REFRESH_TOKENS,
   MAX_RECENT_REFRESH_ROTATIONS,
   MIN_PASSWORD_LENGTH,
   OAUTH_STATE_COOKIE,
+  PASSWORD_RESET_TOKEN_TTL_MS,
   PUBLIC_REGISTER_ROLES,
   REFRESH_TOKEN_COOKIE,
   REFRESH_TOKEN_REUSE_GRACE_MS,
   USER_ROLES,
 } from "../utils/constants.js";
+import {
+  buildResetUrl,
+  generateResetToken,
+  hashResetToken,
+} from "../services/passwordResetService.js";
+import {
+  isEmailConfigured,
+  sendPasswordResetEmail,
+} from "../services/resendEmailService.js";
+
+
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -111,6 +125,204 @@ function isConstantTimeEqual(a, b) {
     return false;
   }
   return crypto.timingSafeEqual(bufA, bufB);
+}
+
+const PASSWORD_RESET_MINUTES = Math.round(PASSWORD_RESET_TOKEN_TTL_MS / 60_000);
+
+function buildPasswordResetResponse(res, statusCode, success, message) {
+  res.set("Cache-Control", "no-store");
+  res.set("Referrer-Policy", "no-referrer");
+  return res.status(statusCode).json({ success, message });
+}
+
+/**
+ * POST /api/auth/forgot-password
+ * Request a password-reset email. Always returns a generic response for valid
+ * email formats so this endpoint cannot be used to enumerate accounts.
+ */
+export async function forgotPassword(req, res, next) {
+  try {
+    const { email } = req.body || {};
+
+    if (typeof email !== "string" || !EMAIL_REGEX.test(email.trim())) {
+      return buildPasswordResetResponse(
+        res,
+        400,
+        false,
+        "Please provide a valid email address."
+      );
+    }
+
+    if (!isEmailConfigured()) {
+      return buildPasswordResetResponse(
+        res,
+        503,
+        false,
+        "Password reset is temporarily unavailable. Please try again later."
+      );
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    const user = await User.findOne({
+      email: normalizedEmail,
+      isActive: true,
+      authProvider: { $ne: AUTH_PROVIDERS.GOOGLE },
+      passwordHash: { $type: "string" },
+    });
+
+    if (!user) {
+      return buildPasswordResetResponse(
+        res,
+        200,
+        true,
+        "If an account exists for this email, a password reset link has been sent."
+      );
+    }
+
+    const { token, tokenHash, expiresAt } = generateResetToken();
+
+    const updatedUser = await User.findOneAndUpdate(
+      {
+        _id: user._id,
+        email: normalizedEmail,
+        isActive: true,
+        authProvider: { $ne: AUTH_PROVIDERS.GOOGLE },
+        passwordHash: { $type: "string" },
+      },
+      {
+        $set: {
+          passwordResetTokenHash: tokenHash,
+          passwordResetExpiresAt: expiresAt,
+        },
+      },
+      { new: false }
+    );
+
+    if (!updatedUser) {
+      return buildPasswordResetResponse(
+        res,
+        200,
+        true,
+        "If an account exists for this email, a password reset link has been sent."
+      );
+    }
+
+    try {
+      await sendPasswordResetEmail({
+        to: normalizedEmail,
+        resetUrl: buildResetUrl(token),
+        expiresInMinutes: PASSWORD_RESET_MINUTES,
+      });
+    } catch (error) {
+      await User.updateOne(
+        {
+          _id: user._id,
+          passwordResetTokenHash: tokenHash,
+        },
+        {
+          $set: {
+            passwordResetTokenHash: null,
+            passwordResetExpiresAt: null,
+          },
+        }
+      ).catch(() => {});
+
+      console.error("Password reset email delivery failed", {
+        code: "email_send_failed",
+      });
+    }
+
+    return buildPasswordResetResponse(
+      res,
+      200,
+      true,
+      "If an account exists for this email, a password reset link has been sent."
+    );
+  } catch (error) {
+    return next(error);
+  }
+}
+
+/**
+ * POST /api/auth/reset-password
+ * Consume a single-use reset token and set a new password. Refresh sessions
+ * for the account are revoked, and access tokens issued before the change
+ * are rejected by authMiddleware via passwordChangedAt.
+ */
+export async function resetPassword(req, res, next) {
+  try {
+    const { token, password } = req.body || {};
+
+    if (
+      typeof token !== "string" ||
+      !token.trim() ||
+      token.trim().length > 512
+    ) {
+      return buildPasswordResetResponse(
+        res,
+        400,
+        false,
+        "Password reset is invalid or has expired."
+      );
+    }
+
+    if (typeof password !== "string") {
+      return buildPasswordResetResponse(
+        res,
+        400,
+        false,
+        "Password is required."
+      );
+    }
+
+    const passwordError = validatePasswordStrength(password);
+    if (passwordError) {
+      return buildPasswordResetResponse(res, 400, false, passwordError);
+    }
+
+    const tokenHash = hashResetToken(token.trim());
+    const now = new Date();
+    const passwordHash = await bcrypt.hash(password, BCRYPT_SALT_ROUNDS);
+
+    const updatedUser = await User.findOneAndUpdate(
+      {
+        passwordResetTokenHash: tokenHash,
+        passwordResetExpiresAt: { $gt: now },
+        isActive: true,
+        authProvider: { $ne: AUTH_PROVIDERS.GOOGLE },
+        passwordHash: { $type: "string" },
+      },
+      {
+        $set: {
+          passwordHash,
+          passwordResetTokenHash: null,
+          passwordResetExpiresAt: null,
+          passwordChangedAt: now,
+          refreshTokens: [],
+          recentRefreshRotations: [],
+        },
+      },
+      { new: false }
+    );
+
+    if (!updatedUser) {
+      return buildPasswordResetResponse(
+        res,
+        400,
+        false,
+        "Password reset is invalid or has expired."
+      );
+    }
+
+    return buildPasswordResetResponse(
+      res,
+      200,
+      true,
+      "Your password has been updated. Please log in again."
+    );
+  } catch (error) {
+    return next(error);
+  }
 }
 
 /**

@@ -46,7 +46,10 @@ export async function authenticate(req, res, next) {
       });
     }
 
-    const user = await User.findById(decoded.sub);
+    const userQuery = User.findById(decoded.sub);
+    const user = await (typeof userQuery?.select === "function"
+      ? userQuery.select("+passwordChangedAt")
+      : userQuery);
     if (!user) {
       return res.status(401).json({
         success: false,
@@ -59,6 +62,23 @@ export async function authenticate(req, res, next) {
         success: false,
         message: "Forbidden: account is deactivated.",
       });
+    }
+
+    // Access tokens are short-lived, but a password change must revoke them
+    // immediately. JWT `iat` is integer seconds while passwordChangedAt can
+    // include milliseconds, so both are compared at second precision. A token
+    // from an earlier second is invalid; same-second ambiguity is bounded by
+    // JWT timestamp precision.
+    if (user.passwordChangedAt && Number.isFinite(decoded.iat)) {
+      const passwordChangedAtSeconds = Math.floor(
+        new Date(user.passwordChangedAt).getTime() / 1000
+      );
+      if (decoded.iat < passwordChangedAtSeconds) {
+        return res.status(401).json({
+          success: false,
+          message: "Unauthorized: session expired. Please sign in again.",
+        });
+      }
     }
 
     req.user = user.toPublicJSON();
