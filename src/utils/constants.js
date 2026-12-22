@@ -34,3 +34,11 @@ export const REFRESH_TOKEN_REUSE_GRACE_MS = 10 * 1000;
 // Upper bound on the number of rotation grace records kept per user. Bounds
 // document growth while still covering several devices rotating concurrently.
 export const MAX_RECENT_REFRESH_ROTATIONS = 5;
+
+// Image upload constraints.
+export const MAX_UPLOAD_FILE_SIZE = 2 * 1024 * 1024; // 2 MB
+export const ALLOWED_UPLOAD_MIME_TYPES = Object.freeze([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+]);

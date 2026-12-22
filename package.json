@@ -10,6 +10,7 @@
     "google-auth-library": "^11.4.1",
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.13.6",
+    "multer": "^2.5.0",
     "stripe": "^23.3.0"
   },
   "name": "green-basket-server",
