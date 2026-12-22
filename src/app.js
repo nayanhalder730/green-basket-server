@@ -9,6 +9,8 @@ import orderRoutes from "./routes/orderRoutes.js";
 import adminOrderRoutes from "./routes/adminOrderRoutes.js";
 import adminDashboardRoutes from "./routes/adminDashboardRoutes.js";
 import adminManagerRoutes from "./routes/adminManagerRoutes.js";
+import adminStoreRoutes from "./routes/adminStoreRoutes.js";
+import adminProductRoutes from "./routes/adminProductRoutes.js";
 import paymentRoutes from "./routes/paymentRoutes.js";
 import aiRoutes from "./routes/aiRoutes.js";
 import { stripeWebhook } from "./controllers/paymentController.js";
@@ -44,6 +46,8 @@ app.use("/api/ai", aiRoutes);
 app.use("/api/admin/orders", adminOrderRoutes);
 app.use("/api/admin/dashboard", adminDashboardRoutes);
 app.use("/api/admin/managers", adminManagerRoutes);
+app.use("/api/admin/stores", adminStoreRoutes);
+app.use("/api/admin/products", adminProductRoutes);
 
 app.get("/api/health", (req, res) => {
   res.status(200).json({

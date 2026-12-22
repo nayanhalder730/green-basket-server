@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import Product from "../models/Product.js";
 import Store from "../models/Store.js";
 import ApiError from "../utils/ApiError.js";
+import PRODUCT_SORT_OPTIONS from "../utils/productSortOptions.js";
 
 const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
 
@@ -11,16 +12,6 @@ const MAX_LIMIT = 60;
 const MAX_PAGE = 1_000_000;
 const MAX_SEARCH_LENGTH = 100;
 const MAX_CATEGORY_LENGTH = 60;
-
-// Query-string sort keys mapped to whitelisted MongoDB sort objects.
-const PRODUCT_SORT_OPTIONS = Object.freeze({
-  newest: Object.freeze({ createdAt: -1 }),
-  featured: Object.freeze({ isFeatured: -1, createdAt: -1 }),
-  price_asc: Object.freeze({ price: 1, createdAt: -1 }),
-  price_desc: Object.freeze({ price: -1, createdAt: -1 }),
-  name_asc: Object.freeze({ name: 1 }),
-  name_desc: Object.freeze({ name: -1 }),
-});
 
 // Fields a store manager may set on create/update. Ownership, activation, and
 // featured status are intentionally excluded and force-set by the server.
