@@ -187,7 +187,11 @@ async function handleSuccessfulCheckout(session, eventCreatedAt) {
 
   const order = await findOrderForSession(session);
   if (!order) {
-    return;
+    // Do not acknowledge a verified paid event that could not be associated
+    // with its Order. A non-2xx response lets Stripe retry instead of silently
+    // leaving a successfully paid Order permanently unpaid.
+    console.error("Stripe webhook stage failed: paid_order_association_missing");
+    throw new ApiError(503, "Unable to match paid Stripe session to an order.");
   }
 
   if (!isStripeSessionForOrder(session, order)) {

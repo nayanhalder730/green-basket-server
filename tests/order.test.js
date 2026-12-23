@@ -1861,6 +1861,38 @@ test("verified Stripe webhook marks the order paid and clears its unchanged cart
   assert.equal(fixture.products[0].stock, 3);
 });
 
+test("verified paid webhook with no matching Order is not acknowledged as processed", async () => {
+  configureStripeTest();
+  const customer = makeUserDoc("customer");
+  const fixture = await setupCheckoutFixture({ customer, productOverrides: [{ stock: 5 }], cartQuantities: [2] });
+  const checkout = await invoke(createStripeCheckoutSession, {
+    user: { id: String(customer._id) },
+    body: { deliveryInfo: { ...VALID_DELIVERY } },
+  });
+  const session = await stripeGateway.retrieveCheckoutSession(checkout.res.body.data.checkoutSession.id);
+  session.status = "complete";
+  session.payment_status = "paid";
+  session.payment_intent = "pi_test_unmatched";
+  session.metadata = { ...session.metadata, orderId: String(oid()) };
+  const event = {
+    id: `evt_${oid().toHexString()}`,
+    type: "checkout.session.completed",
+    created: Math.floor(Date.now() / 1000),
+    data: { object: session },
+  };
+
+  const result = await invoke(stripeWebhook, {
+    body: Buffer.from(JSON.stringify(event)),
+    get: (header) => header === "stripe-signature" ? "test-signature" : undefined,
+  });
+
+  assert.equal(result.nextError?.statusCode, 500);
+  assert.equal(fixture.orderMock.orders[0].paymentStatus, PAYMENT_STATUSES.UNPAID);
+  assert.equal(fixture.orderMock.orders[0].transactionId, null);
+  assert.equal(fixture.orderMock.orders[0].paidAt, null);
+  assert.equal(fixture.products[0].stock, 3);
+});
+
 test("expired Stripe checkout fails the order, restores reserved stock once, and leaves the cart", async (t) => {
   configureStripeTest();
   const customer = makeUserDoc("customer");
