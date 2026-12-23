@@ -15,9 +15,11 @@ import adminManagerRoutes from "./routes/adminManagerRoutes.js";
 import adminStoreRoutes from "./routes/adminStoreRoutes.js";
 import adminProductRoutes from "./routes/adminProductRoutes.js";
 import adminTransactionRoutes from "./routes/adminTransactionRoutes.js";
+import adminContactMessagesRoutes from "./routes/adminContactMessagesRoutes.js";
 import paymentRoutes from "./routes/paymentRoutes.js";
 import aiRoutes from "./routes/aiRoutes.js";
 import uploadRoutes from "./routes/uploadRoutes.js";
+import contactRoutes from "./routes/contactRoutes.js";
 import { stripeWebhook } from "./controllers/paymentController.js";
 
 const app = express();
@@ -80,12 +82,14 @@ app.use("/api/orders", orderRoutes);
 app.use("/api/payments", paymentRoutes);
 app.use("/api/ai", aiRoutes);
 app.use("/api/uploads", uploadRoutes);
+app.use("/api/contact", contactRoutes);
 app.use("/api/admin/orders", adminOrderRoutes);
 app.use("/api/admin/dashboard", adminDashboardRoutes);
 app.use("/api/admin/managers", adminManagerRoutes);
 app.use("/api/admin/stores", adminStoreRoutes);
 app.use("/api/admin/products", adminProductRoutes);
 app.use("/api/admin/transactions", adminTransactionRoutes);
+app.use("/api/admin/contact-messages", adminContactMessagesRoutes);
 
 app.use((req, res) => {
   res.status(404).json({
