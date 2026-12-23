@@ -815,7 +815,13 @@ export async function updateMyProfile(req, res, next) {
     }
 
     const update = validateProfileUpdate(req.body);
-    const user = await User.findById(userId);
+    const userQuery = User.findById(userId);
+    // passwordHash is select:false. The User pre-validate hook checks it for
+    // local accounts, so include it for this server-side save. toPublicJSON()
+    // still excludes it from the response.
+    const user = await (typeof userQuery?.select === "function"
+      ? userQuery.select("+passwordHash")
+      : userQuery);
     if (!user) {
       throw new ApiError(404, "User account was not found.");
     }
@@ -841,6 +847,14 @@ export async function updateMyProfile(req, res, next) {
       data: { user: user.toPublicJSON() },
     });
   } catch (error) {
+    if (error?.name === "ValidationError") {
+      return next(new ApiError(400, "Profile details are invalid."));
+    }
+    if (error?.code === 11000) {
+      return next(
+        new ApiError(409, "Profile details conflict with an existing account.")
+      );
+    }
     return next(error);
   }
 }

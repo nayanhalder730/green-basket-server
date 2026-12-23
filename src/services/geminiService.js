@@ -2,10 +2,10 @@ import { GoogleGenAI, Type } from "@google/genai";
 import { getGeminiApiKey } from "../config/geminiConfig.js";
 import ApiError from "../utils/ApiError.js";
 
-const MODEL_NAME = "gemini-3.8-flash";
-const REQUEST_TIMEOUT_MS = 30_000;
-const MAX_PROVIDER_ATTEMPTS = 2;
-const INITIAL_RETRY_DELAY_MS = 500;
+const MODEL_NAME = "gemini-3.5-flash-lite";
+const REQUEST_TIMEOUT_MS = 45_000;
+const MAX_PROVIDER_ATTEMPTS = 3;
+const INITIAL_RETRY_DELAY_MS = 1_000;
 
 const SYSTEM_INSTRUCTION = [
   "You are GreenBasket's grocery assistant.",
@@ -168,16 +168,17 @@ function logProviderFailure(error) {
   // Never log provider messages, request data, headers, credentials, or keys.
   console.error("Gemini provider request failed", {
     model: MODEL_NAME,
-    ...details,
+    category: details.category,
   });
   return details.category;
 }
 
 function isRetryableProviderFailure(error) {
-  const status = Number.isInteger(error?.status)
-    ? error.status
-    : error?.statusCode;
-  return isTimeoutError(error) || (Number.isInteger(status) && status >= 500 && status <= 599);
+  // Google recommends bounded exponential backoff for transient 5xx and
+  // timeout failures. A 429 may represent depleted quota, so surface it
+  // without repeating a request that is unlikely to recover immediately.
+  const { category } = getProviderFailureDetails(error);
+  return category === "timeout" || category === "provider_unavailable";
 }
 
 function wait(milliseconds) {
@@ -295,8 +296,13 @@ export const geminiService = {
         break;
       } catch (error) {
         const category = logProviderFailure(error);
-        if (attempt < MAX_PROVIDER_ATTEMPTS && isRetryableProviderFailure(error)) {
-          await wait(INITIAL_RETRY_DELAY_MS * 2 ** (attempt - 1));
+        const canRetry =
+          attempt < MAX_PROVIDER_ATTEMPTS && isRetryableProviderFailure(error);
+
+        if (canRetry) {
+          const exponentialDelay = INITIAL_RETRY_DELAY_MS * 2 ** (attempt - 1);
+          const jitter = Math.floor(Math.random() * 251);
+          await wait(exponentialDelay + jitter);
           continue;
         }
         if (category === "timeout") {
@@ -306,6 +312,24 @@ export const geminiService = {
           );
         }
 
+        if (category === "quota_or_rate_limit") {
+          throw new ApiError(
+            429,
+            "The AI assistant provider has reached its current usage limit. Please try again later."
+          );
+        }
+        if (category === "authentication_or_permission") {
+          throw new ApiError(
+            502,
+            "The AI assistant is not available because its provider configuration needs attention."
+          );
+        }
+        if (category === "model_unavailable" || category === "provider_error") {
+          throw new ApiError(
+            502,
+            "The AI assistant provider rejected the request. Please try again later."
+          );
+        }
         throw new ApiError(
           503,
           "The AI assistant is temporarily unavailable. Please try again later."

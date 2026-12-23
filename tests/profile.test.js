@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import app from "../src/app.js";
+import { updateMyProfile } from "../src/controllers/authController.js";
 import User from "../src/models/User.js";
 import { signAccessToken } from "../src/lib/jwt.js";
 import { ACCESS_TOKEN_COOKIE } from "../src/utils/constants.js";
@@ -14,6 +15,7 @@ const originalSave = User.prototype.save;
 
 let currentUser;
 let lookedUpIds;
+let selectedFields;
 let saveCount;
 
 function makeUser(role = "customer") {
@@ -61,11 +63,15 @@ async function patchProfile(baseUrl, user, payload, { authenticated = true } = {
 test.beforeEach(() => {
   currentUser = makeUser("customer");
   lookedUpIds = [];
+  selectedFields = [];
   saveCount = 0;
   User.findById = (id) => {
     lookedUpIds.push(String(id));
     return {
-      select: async () => currentUser,
+      select: (fields) => {
+        selectedFields.push(fields);
+        return Promise.resolve(currentUser);
+      },
       then(resolve, reject) {
         return Promise.resolve(currentUser).then(resolve, reject);
       },
@@ -75,6 +81,88 @@ test.beforeEach(() => {
     saveCount += 1;
     return this;
   };
+});
+
+async function invokeProfileUpdate(payload, user = currentUser) {
+  const result = { status: null, body: null };
+  let forwardedError;
+  const res = {
+    status(status) {
+      result.status = status;
+      return this;
+    },
+    json(body) {
+      result.body = body;
+      return this;
+    },
+  };
+
+  await updateMyProfile(
+    { user: user?.toPublicJSON?.() ?? null, body: payload },
+    res,
+    (error) => {
+      forwardedError = error;
+    }
+  );
+  return { result, error: forwardedError };
+}
+
+test("profile save selects the hidden password hash for model validation only", async () => {
+  const { result, error } = await invokeProfileUpdate({ name: "Updated Name" });
+  assert.equal(error, undefined);
+  assert.equal(result.status, 200);
+  assert.ok(selectedFields.includes("+passwordHash"));
+  assert.equal("passwordHash" in result.body.data.user, false);
+});
+
+test("profile validation errors return 400", async () => {
+  User.prototype.save = async function () {
+    const error = new Error("private validation detail");
+    error.name = "ValidationError";
+    throw error;
+  };
+
+  const { error } = await invokeProfileUpdate({ name: "Updated Name" });
+  assert.equal(error.statusCode, 400);
+  assert.equal(error.message, "Profile details are invalid.");
+});
+
+test("profile unique conflicts return 409 without database details", async () => {
+  User.prototype.save = async function () {
+    const error = new Error("private duplicate index detail");
+    error.code = 11000;
+    throw error;
+  };
+
+  const { error } = await invokeProfileUpdate({ name: "Updated Name" });
+  assert.equal(error.statusCode, 409);
+  assert.equal(
+    error.message,
+    "Profile details conflict with an existing account."
+  );
+});
+
+test("unexpected profile database errors are forwarded to the global handler", async () => {
+  const failure = new Error("database unavailable");
+  User.prototype.save = async function () {
+    throw failure;
+  };
+
+  const { error } = await invokeProfileUpdate({ name: "Updated Name" });
+  assert.equal(error, failure);
+});
+
+test("profile update returns 401 and 404 for missing identity and user", async () => {
+  const missingIdentity = await invokeProfileUpdate({ name: "Updated Name" }, null);
+  assert.equal(missingIdentity.error.statusCode, 401);
+
+  const authenticatedUser = makeUser("customer");
+  currentUser = null;
+  const missingUser = await invokeProfileUpdate(
+    { name: "Updated Name" },
+    authenticatedUser
+  );
+  assert.equal(missingUser.error.statusCode, 404);
 });
 
 test.afterEach(() => {
