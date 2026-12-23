@@ -7,7 +7,11 @@ import {
   googleAuthCallback,
   googleAuthStart,
 } from "../src/controllers/authController.js";
-import { getGoogleAuthUrl, verifyGoogleAuthCode } from "../src/services/googleAuthService.js";
+import {
+  getGoogleAuthUrl,
+  getGoogleOAuthConfig,
+  verifyGoogleAuthCode,
+} from "../src/services/googleAuthService.js";
 import { OAUTH_STATE_COOKIE } from "../src/utils/constants.js";
 
 const originalGenerateAuthUrl = OAuth2Client.prototype.generateAuthUrl;
@@ -104,26 +108,43 @@ test.afterEach(() => {
 });
 
 test("Google start creates a random state, embeds it in the auth URL, and stores an HTTP-only state cookie", async () => {
+  const previousNodeEnv = process.env.NODE_ENV;
+  const previousCallbackUrl = process.env.GOOGLE_CALLBACK_URL;
+  process.env.NODE_ENV = "production";
+  process.env.GOOGLE_CALLBACK_URL =
+    "https://green-basket-server-nu.vercel.app/api/auth/google/callback";
   let authOptions;
   OAuth2Client.prototype.generateAuthUrl = (options) => {
     authOptions = options;
     return "https://accounts.google.test/authorize";
   };
 
-  const res = makeResponse();
-  let nextError;
-  await googleAuthStart({}, res, (error) => {
-    nextError = error;
-  });
+  try {
+    const res = makeResponse();
+    let nextError;
+    await googleAuthStart({}, res, (error) => {
+      nextError = error;
+    });
 
-  assert.equal(nextError, undefined);
-  assert.equal(res.statusCode, 302);
-  assert.equal(res.redirectUrl, "https://accounts.google.test/authorize");
-  assert.match(authOptions.state, /^[a-f0-9]{64}$/);
-  assert.deepEqual(authOptions.scope, ["openid", "email", "profile"]);
-  const stateCookie = res.cookies.find(({ name }) => name === OAUTH_STATE_COOKIE);
-  assert.equal(stateCookie.value, authOptions.state);
-  assert.equal(stateCookie.options.httpOnly, true);
+    assert.equal(nextError, undefined);
+    assert.equal(res.statusCode, 302);
+    assert.equal(res.redirectUrl, "https://accounts.google.test/authorize");
+    assert.match(authOptions.state, /^[a-f0-9]{64}$/);
+    assert.deepEqual(authOptions.scope, ["openid", "email", "profile"]);
+    const stateCookie = res.cookies.find(({ name }) => name === OAUTH_STATE_COOKIE);
+    assert.equal(stateCookie.value, authOptions.state);
+    assert.equal(stateCookie.options.httpOnly, true);
+    assert.equal(stateCookie.options.secure, true);
+    assert.equal(stateCookie.options.sameSite, "lax");
+    assert.equal(stateCookie.options.path, "/api/auth/google");
+    assert.equal(stateCookie.options.maxAge, 10 * 60 * 1000);
+    assert.equal(Object.hasOwn(stateCookie.options, "domain"), false);
+  } finally {
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+    if (previousCallbackUrl === undefined) delete process.env.GOOGLE_CALLBACK_URL;
+    else process.env.GOOGLE_CALLBACK_URL = previousCallbackUrl;
+  }
 });
 
 test("Google auth URL uses the requested state and expected consent options", () => {
@@ -137,6 +158,134 @@ test("Google auth URL uses the requested state and expected consent options", ()
   assert.equal(authOptions.state, "state-from-test");
   assert.equal(authOptions.access_type, "online");
   assert.equal(authOptions.prompt, "select_account");
+});
+
+test("production Google OAuth requires an HTTPS callback URL", () => {
+  const previousNodeEnv = process.env.NODE_ENV;
+  const previousCallbackUrl = process.env.GOOGLE_CALLBACK_URL;
+  const previousServerUrl = process.env.SERVER_URL;
+  process.env.NODE_ENV = "production";
+
+  try {
+    delete process.env.GOOGLE_CALLBACK_URL;
+    process.env.SERVER_URL = "https://green-basket-server-nu.vercel.app";
+    assert.throws(
+      () => getGoogleOAuthConfig(),
+      (error) =>
+        error.statusCode === 500 &&
+        /configured explicitly in production/.test(error.message)
+    );
+
+    process.env.GOOGLE_CALLBACK_URL =
+      "https://green-basket-server-nu.vercel.app/api/auth/google/callback";
+    assert.equal(
+      getGoogleOAuthConfig().redirectUri,
+      "https://green-basket-server-nu.vercel.app/api/auth/google/callback"
+    );
+  } finally {
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+    if (previousCallbackUrl === undefined) delete process.env.GOOGLE_CALLBACK_URL;
+    else process.env.GOOGLE_CALLBACK_URL = previousCallbackUrl;
+    if (previousServerUrl === undefined) delete process.env.SERVER_URL;
+    else process.env.SERVER_URL = previousServerUrl;
+  }
+});
+
+test("rejects the malformed localhost callback produced by a URL-valued PORT", () => {
+  const names = ["NODE_ENV", "VERCEL", "GOOGLE_CALLBACK_URL", "SERVER_URL", "PORT"];
+  const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+
+  try {
+    process.env.NODE_ENV = "development";
+    delete process.env.VERCEL;
+    delete process.env.GOOGLE_CALLBACK_URL;
+    delete process.env.SERVER_URL;
+    process.env.PORT =
+      "https://green-basket-server-nu.vercel.app/api/auth/google/callback";
+
+    // The previous fallback turned this PORT value into:
+    // http://localhost:https://green-basket-server-nu.vercel.app/api/auth/google/callback/api/auth/google/callback
+    assert.throws(
+      () => getGoogleOAuthConfig(),
+      (error) => error.statusCode === 500 && /port is invalid/.test(error.message)
+    );
+  } finally {
+    for (const name of names) {
+      if (previous[name] === undefined) delete process.env[name];
+      else process.env[name] = previous[name];
+    }
+  }
+});
+
+test("rejects the exact malformed production redirect URI reported by Google", () => {
+  const previousNodeEnv = process.env.NODE_ENV;
+  const previousCallbackUrl = process.env.GOOGLE_CALLBACK_URL;
+
+  try {
+    process.env.NODE_ENV = "production";
+    process.env.GOOGLE_CALLBACK_URL =
+      "http://localhost:https://green-basket-server-nu.vercel.app/api/auth/google/callback";
+    assert.throws(
+      () => getGoogleOAuthConfig(),
+      (error) => error.statusCode === 500 && /callback URL/.test(error.message)
+    );
+  } finally {
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+    if (previousCallbackUrl === undefined) delete process.env.GOOGLE_CALLBACK_URL;
+    else process.env.GOOGLE_CALLBACK_URL = previousCallbackUrl;
+  }
+});
+
+test("local Google OAuth keeps its localhost callback fallback for numeric PORT", () => {
+  const names = ["NODE_ENV", "VERCEL", "GOOGLE_CALLBACK_URL", "SERVER_URL", "PORT"];
+  const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+
+  try {
+    process.env.NODE_ENV = "development";
+    delete process.env.VERCEL;
+    delete process.env.GOOGLE_CALLBACK_URL;
+    delete process.env.SERVER_URL;
+    process.env.PORT = "5000";
+    assert.equal(
+      getGoogleOAuthConfig().redirectUri,
+      "http://localhost:5000/api/auth/google/callback"
+    );
+  } finally {
+    for (const name of names) {
+      if (previous[name] === undefined) delete process.env[name];
+      else process.env[name] = previous[name];
+    }
+  }
+});
+
+test("Google authorization URL contains the code flow, callback, scopes, and state", () => {
+  const previousNodeEnv = process.env.NODE_ENV;
+  const previousCallbackUrl = process.env.GOOGLE_CALLBACK_URL;
+  process.env.NODE_ENV = "production";
+  process.env.GOOGLE_CALLBACK_URL =
+    "https://green-basket-server-nu.vercel.app/api/auth/google/callback";
+
+  try {
+    OAuth2Client.prototype.generateAuthUrl = originalGenerateAuthUrl;
+    const authUrl = new URL(getGoogleAuthUrl("secure-state"));
+    assert.equal(authUrl.searchParams.get("response_type"), "code");
+    assert.equal(
+      authUrl.searchParams.get("redirect_uri"),
+      "https://green-basket-server-nu.vercel.app/api/auth/google/callback"
+    );
+    assert.equal(authUrl.searchParams.get("state"), "secure-state");
+    assert.deepEqual(
+      authUrl.searchParams.get("scope").split(" ").sort(),
+      ["email", "openid", "profile"]
+    );
+  } finally {
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+    if (previousCallbackUrl === undefined) delete process.env.GOOGLE_CALLBACK_URL;
+    else process.env.GOOGLE_CALLBACK_URL = previousCallbackUrl;
+  }
 });
 
 test("Google callback rejects missing and invalid state cookies before token exchange", async (t) => {

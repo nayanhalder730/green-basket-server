@@ -7,11 +7,54 @@ import ApiError from "../utils/ApiError.js";
 export function getGoogleOAuthConfig() {
   const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
-  const port = process.env.PORT || 5000;
-  const serverUrl = process.env.SERVER_URL?.trim() || `http://localhost:${port}`;
-  const redirectUri =
-    process.env.GOOGLE_CALLBACK_URL?.trim() ||
-    `${serverUrl.replace(/\/+$/, "")}/api/auth/google/callback`;
+  const isProduction =
+    process.env.NODE_ENV === "production" || process.env.VERCEL === "1";
+  const configuredServerUrl = process.env.SERVER_URL?.trim();
+  const configuredCallbackUrl = process.env.GOOGLE_CALLBACK_URL?.trim();
+
+  if (isProduction && !configuredCallbackUrl) {
+    throw new ApiError(
+      500,
+      "Google OAuth callback URL must be configured explicitly in production."
+    );
+  }
+
+  let redirectUri = configuredCallbackUrl;
+  if (!redirectUri && configuredServerUrl) {
+    redirectUri = `${configuredServerUrl.replace(/\/+$/, "")}/api/auth/google/callback`;
+  }
+  if (!redirectUri && !isProduction) {
+    const rawPort = process.env.PORT?.trim() || "5000";
+    const port = Number(rawPort);
+    if (!/^\d+$/.test(rawPort) || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new ApiError(500, "Local Google OAuth port is invalid.");
+    }
+    redirectUri = `http://localhost:${port}/api/auth/google/callback`;
+  }
+
+  let parsedRedirectUri;
+  try {
+    parsedRedirectUri = new URL(redirectUri);
+  } catch {
+    throw new ApiError(500, "Google OAuth callback URL is invalid.");
+  }
+
+  if (
+    !["http:", "https:"].includes(parsedRedirectUri.protocol) ||
+    !parsedRedirectUri.hostname ||
+    parsedRedirectUri.username ||
+    parsedRedirectUri.password ||
+    parsedRedirectUri.search ||
+    parsedRedirectUri.hash ||
+    (isProduction && parsedRedirectUri.protocol !== "https:")
+  ) {
+    throw new ApiError(
+      500,
+      isProduction
+        ? "Google OAuth callback URL must be a valid HTTPS URL in production."
+        : "Google OAuth callback URL is invalid."
+    );
+  }
 
   if (
     !clientId ||
@@ -22,7 +65,7 @@ export function getGoogleOAuthConfig() {
     throw new ApiError(500, "Google OAuth credentials are not configured.");
   }
 
-  return { clientId, clientSecret, redirectUri };
+  return { clientId, clientSecret, redirectUri: parsedRedirectUri.toString() };
 }
 
 /**
