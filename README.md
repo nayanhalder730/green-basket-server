@@ -1,8 +1,17 @@
 # GreenBasket — Server
 
-GreenBasket is a multi-role grocery marketplace project based on Assignment-10 Category 07. This repository contains its Express API and MongoDB-backed services. Customers use the API to browse stores and products, manage a cart, place orders, and check payment and order status. Store managers manage their assigned store's catalogue and fulfillment. Admins manage marketplace stores, products, and manager accounts and inspect orders and dashboard statistics.
+GreenBasket is a multi-role grocery marketplace project based on Assignment-10 Category 07. This repository contains its Express API and MongoDB-backed services. Customers use the API to browse stores and products, manage a cart, place orders, and check payment and order status. Store managers manage their assigned store's catalogue and fulfillment. Admins manage marketplace stores, products, and manager accounts and inspect orders, transactions, contact messages, and dashboard statistics.
 
-The frontend is maintained separately in the [GreenBasket client repository](https://github.com/nayanhalder730/green-basket-client). No deployed API URL has been verified.
+The frontend is maintained separately in the [GreenBasket client repository](https://github.com/nayanhalder730/green-basket-client).
+
+## Live links
+
+- **Live backend API:** <https://green-basket-server-nu.vercel.app/>
+- **API health endpoint:** <https://green-basket-server-nu.vercel.app/api/health>
+- **Database readiness endpoint:** <https://green-basket-server-nu.vercel.app/api/health/ready>
+- **Live frontend:** <https://green-basket-client-black.vercel.app/>
+- **Server repository:** <https://github.com/nayanhalder730/green-basket-server>
+- **Client repository:** <https://github.com/nayanhalder730/green-basket-client>
 
 ## Implemented API capabilities
 
@@ -10,14 +19,15 @@ The frontend is maintained separately in the [GreenBasket client repository](htt
 - Password reset requests and one-time reset links sent through Resend when configured.
 - Public active-store and active-product catalogue endpoints with search, filters, sorting, and pagination.
 - Customer carts backed by MongoDB and server-calculated prices.
-- Customer checkout using Cash on Delivery or Stripe Checkout, order history, and eligible cancellation.
+- Customer checkout using Cash on Delivery or Stripe Checkout, buy-now checkout, checkout quotes, order history, invoices, and eligible cancellation.
 - Store Manager store profile, product, and order fulfillment operations scoped to the assigned store.
-- Admin manager account, store, product, order monitoring, and dashboard statistics APIs.
+- Admin manager account, store, product, order monitoring, transaction, contact-message, and dashboard statistics APIs.
+- Public contact message submission with persistent storage and admin review.
 - Authenticated image uploads validated by file signature and forwarded to ImageBB when configured.
 - Rate-limited Gemini grocery assistant endpoint with catalogue-grounded product recommendations.
-- `GET /api/health` status endpoint.
+- `GET /api/health` liveness status endpoint and `GET /api/health/ready` database readiness endpoint.
 
-Provider integrations are implemented behind configuration checks. Their live credentials, external service availability, and production deployment have not been verified here; Gemini responses are covered by mocked tests rather than a live-service check.
+Provider integrations are implemented behind configuration checks. Live credentials and external service behavior are managed outside this repository; automated tests mock provider calls, and live provider integrations should be verified separately.
 
 ## Technology
 
@@ -25,7 +35,14 @@ Provider integrations are implemented behind configuration checks. Their live cr
 - MongoDB through Mongoose `^9.13.6`.
 - `jsonwebtoken`, `bcryptjs`, `cookie-parser`, `cors`, and `dotenv`.
 - `stripe`, `google-auth-library`, `@google/genai`, `multer`, and `axios`.
-- Node.js built-in test runner.
+- Node.js built-in test runner (`node --test`).
+
+### Important npm packages
+
+Verified from `package.json`:
+
+- **Runtime:** `express`, `mongoose`, `jsonwebtoken`, `bcryptjs`, `cookie-parser`, `cors`, `dotenv`, `stripe`, `google-auth-library`, `@google/genai`, `multer`, `axios`.
+- **Development:** `nodemon`.
 
 ## Requirements
 
@@ -34,7 +51,7 @@ Provider integrations are implemented behind configuration checks. Their live cr
 - Valid access and refresh JWT secrets.
 - Optional provider credentials for Google OAuth, Stripe, Resend email, ImageBB uploads, and Gemini assistant requests.
 
-## Install and run
+## Installation and running
 
 From this repository directory:
 
@@ -64,11 +81,11 @@ npm run dev
 npm start
 ```
 
-The default port is `5000`. The API allows the client origin configured by `CLIENT_URL` (default `http://localhost:3000`). Use `http://localhost:5000/api/health` for the local health endpoint.
+The default port is `5000`. The API allows the client origin configured by `CLIENT_URL` (default `http://localhost:3000`). Use `http://localhost:5000/api/health` for the local liveness endpoint and `http://localhost:5000/api/health/ready` for database readiness.
 
 ## Environment configuration
 
-Start from `.env.example`. It documents the supported baseline values:
+Start from `.env.example`. It contains placeholders only and documents the supported baseline values:
 
 | Variable | Purpose |
 | --- | --- |
@@ -82,8 +99,9 @@ Start from `.env.example`. It documents the supported baseline values:
 | `RESEND_API_KEY`, `EMAIL_FROM_ADDRESS`, `EMAIL_FROM_NAME` | Password-reset email delivery. |
 | `GEMINI_API_KEY` | Grocery assistant provider access. |
 | `DELIVERY_FEE` | Server-side delivery fee; default is `60`. |
+| `IMAGEBB_API_KEY` | Server-only ImageBB upload proxy key. |
 
-`IMAGEBB_API_KEY` is listed in `.env.example` for the ImageBB upload proxy. Replace its placeholder in the private local `.env` to enable uploads. `SERVER_URL` is optional; Google OAuth falls back to localhost when it is absent. Provider settings can remain unset if the corresponding integration is not being used.
+`IMAGEBB_API_KEY` is listed in `.env.example` for the ImageBB upload proxy. Replace its placeholder in the private local `.env` to enable uploads. `SERVER_URL` is optional; Google OAuth falls back to localhost when it is absent. Provider settings can remain unset if the corresponding integration is not being used. Never commit real environment values or expose them in documentation.
 
 ## API route overview
 
@@ -95,18 +113,20 @@ All routes are mounted by `src/app.js` under `/api`.
 | `/api/stores` | Public store catalogue, admin store management, and Store Manager's assigned store profile. |
 | `/api/products` | Public product catalogue, Store Manager products, and admin product writes under `/admin`. |
 | `/api/cart` | Authenticated customer's cart and item operations. |
-| `/api/orders` | Customer orders and cancellation; Store Manager order list, details, and status updates under `/store`. |
-| `/api/payments` | Stripe Checkout, customer payment return checks, and the Stripe webhook. |
+| `/api/orders` | Customer orders, buy-now orders, checkout quotes, invoices, and cancellation; Store Manager order list, details, status updates, and `dashboard-stats` under `/store`. |
+| `/api/payments` | Stripe Checkout, buy-now Checkout Session, customer payment return checks, and the Stripe webhook. |
 | `/api/ai` | Rate-limited grocery assistant. |
 | `/api/uploads` | Authenticated, role-checked image upload. |
+| `/api/contact` | Public contact message submission (rate-limited). |
 | `/api/admin/orders` | Read-only admin order monitoring. |
 | `/api/admin/dashboard` | Admin statistics. |
 | `/api/admin/transactions` | `GET /api/admin/transactions` lists persisted Order payment records. Requires an authenticated Admin; supports validated payment-status filtering and server-side pagination. |
 | `/api/admin/managers` | Admin Store Manager account management. |
 | `/api/admin/stores` | Admin store listing and detail. |
 | `/api/admin/products` | Admin product listing and detail. |
-| `/api/orders/store/dashboard-stats` | `GET /api/orders/store/dashboard-stats` returns aggregate statistics for the authenticated Store Manager's assigned store. Requires Store Manager role; the server derives and enforces store scope from the account. |
-| `/api/health` | API health status. |
+| `/api/admin/contact-messages` | Admin contact message listing. |
+| `/api/health` | API liveness health status. |
+| `/api/health/ready` | Database readiness check (`503` if MongoDB is unavailable). |
 
 The exact supported methods and request fields are defined in `src/routes/` and their controllers. The API returns JSON envelopes with `success`, optional `message`, and `data` or `errors` fields.
 
@@ -122,12 +142,12 @@ After login, the Admin creates a Store Manager through `POST /api/admin/managers
 
 ## Integrations and limitations
 
-- **Stripe:** Checkout and webhook code are implemented. Set valid Stripe secrets and `CLIENT_URL`; webhook signature verification uses the raw request body. No live transaction or deployed webhook has been verified in this documentation pass.
+- **Stripe:** Checkout and webhook code are implemented. Set valid Stripe secrets and `CLIENT_URL`; webhook signature verification uses the raw request body. Configure the production webhook endpoint in the Stripe dashboard before accepting live payments.
 - **Google OAuth:** OAuth routes and ID-token verification are implemented. Configure Google client credentials and a matching callback URL before use.
 - **Resend:** Password reset email delivery is implemented and requires the API key and sender settings. It is unavailable when those settings are missing or placeholders.
-- **ImageBB:** Upload proxy and input validation are implemented. Configure the server-only `IMAGEBB_API_KEY` as described above. No live upload is claimed.
-- **Gemini:** The assistant endpoint and structured response handling are implemented. A valid `GEMINI_API_KEY` is needed; automated tests mock provider calls, and live integration status is unverified.
-- **Deployment:** No production API URL or production deployment has been verified.
+- **ImageBB:** Upload proxy and input validation are implemented. Configure the server-only `IMAGEBB_API_KEY` as described above.
+- **Gemini:** The assistant endpoint and structured response handling are implemented. A valid `GEMINI_API_KEY` is needed; automated tests mock provider calls, and live integration should be verified independently.
+- **Deployment:** The API is deployed at <https://green-basket-server-nu.vercel.app/>; health and readiness endpoints are available at `/api/health` and `/api/health/ready`. Provider credentials and dashboard settings are managed outside the repository.
 
 ## Tests
 
@@ -150,7 +170,7 @@ Tests use Node's built-in runner and mocks for database and provider interaction
 
 ## Production deployment checklist
 
-This repository does not deploy the API or create provider resources. Before production traffic, complete and verify these steps:
+Before production traffic or configuration changes, complete and verify these steps:
 
 - **Backend host:** deploy this Node.js service on a supported Node 22+ host, configure the start command `npm start`, set `NODE_ENV=production` and a private `PORT` as required by the host, and keep logs free of credentials and personal data.
 - **MongoDB:** create a production database and least-privilege application user, use the provider's TLS connection string as `MONGODB_URI`, restrict network access to the API host, and configure backups/retention in the MongoDB dashboard.
@@ -161,8 +181,8 @@ This repository does not deploy the API or create provider resources. Before pro
 - **Gemini:** configure `GEMINI_API_KEY` in the backend host secret manager and confirm the selected Google AI project/API access and quota in its dashboard.
 - **Resend:** configure `RESEND_API_KEY`, `EMAIL_FROM_ADDRESS`, and `EMAIL_FROM_NAME`; verify the sending domain/address and DNS records in the Resend dashboard.
 - **ImageBB:** configure server-only `IMAGEBB_API_KEY` in the host secret manager. Never expose it as a `NEXT_PUBLIC_*` value.
-- **Health checks:** configure the host's HTTP health check to `GET /api/health` and verify it returns HTTP 200 after startup.
+- **Health checks:** configure the host's HTTP health check to `GET /api/health` (and database readiness monitoring to `GET /api/health/ready`) and verify HTTP 200 after startup.
 - **Frontend:** deploy the client separately and configure its public `NEXT_PUBLIC_API_URL` to the HTTPS API origin. This is browser-visible configuration, not a secret. Confirm the host's build/start commands are `npm run build` and `npm run start`.
 - **Accounts and operations:** provision the initial Admin using the secure procedure above, create/assign managers, verify role restrictions, and arrange monitoring, backups, incident response, and credential rotation before opening access.
 
-The provider dashboards, production DNS, deployed origin values, credentials, database, webhook delivery, and live service behavior require manual setup and verification. None have been configured or verified by this repository documentation.
+Provider dashboard settings, production DNS, credentials, database configuration, webhook delivery, and live provider behavior remain managed outside this repository and should be verified by the deployment operator.
