@@ -109,8 +109,10 @@ test.afterEach(() => {
 
 test("Google start creates a random state, embeds it in the auth URL, and stores an HTTP-only state cookie", async () => {
   const previousNodeEnv = process.env.NODE_ENV;
+  const previousVercel = process.env.VERCEL;
   const previousCallbackUrl = process.env.GOOGLE_CALLBACK_URL;
-  process.env.NODE_ENV = "production";
+  delete process.env.NODE_ENV;
+  process.env.VERCEL = "1";
   process.env.GOOGLE_CALLBACK_URL =
     "https://green-basket-server-nu.vercel.app/api/auth/google/callback";
   let authOptions;
@@ -142,6 +144,8 @@ test("Google start creates a random state, embeds it in the auth URL, and stores
   } finally {
     if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
     else process.env.NODE_ENV = previousNodeEnv;
+    if (previousVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = previousVercel;
     if (previousCallbackUrl === undefined) delete process.env.GOOGLE_CALLBACK_URL;
     else process.env.GOOGLE_CALLBACK_URL = previousCallbackUrl;
   }
@@ -373,18 +377,40 @@ test("Google ID-token verification failures are sanitized", async () => {
 });
 
 test("verified Google identity is normalized and provisions a customer session", async () => {
-  const { res, nextError } = await invokeCallback(
-    makeCallbackRequest({ state: "same", cookieState: "same", code: "mock-code" })
-  );
+  const previousNodeEnv = process.env.NODE_ENV;
+  const previousVercel = process.env.VERCEL;
+  const previousCallbackUrl = process.env.GOOGLE_CALLBACK_URL;
+  delete process.env.NODE_ENV;
+  process.env.VERCEL = "1";
+  process.env.GOOGLE_CALLBACK_URL =
+    "https://green-basket-server-nu.vercel.app/api/auth/google/callback";
 
-  assert.equal(nextError, undefined);
-  assert.equal(res.statusCode, 200);
-  assert.equal(res.body.data.user.email, "shopper@example.com");
-  assert.equal(res.body.data.user.role, "customer");
-  assert.equal(res.body.data.user.authProvider, "google");
-  assert.equal(savedUser.googleId, "google-user-123");
-  assert.equal(res.cookies.length, 2);
-  assert.equal(res.clearedCookies.some(({ name }) => name === OAUTH_STATE_COOKIE), true);
+  try {
+    const { res, nextError } = await invokeCallback(
+      makeCallbackRequest({ state: "same", cookieState: "same", code: "mock-code" })
+    );
+
+    assert.equal(nextError, undefined);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.data.user.email, "shopper@example.com");
+    assert.equal(res.body.data.user.role, "customer");
+    assert.equal(res.body.data.user.authProvider, "google");
+    assert.equal(savedUser.googleId, "google-user-123");
+    assert.equal(res.cookies.length, 2);
+    for (const cookie of res.cookies) {
+      assert.equal(cookie.options.httpOnly, true);
+      assert.equal(cookie.options.secure, true);
+      assert.equal(cookie.options.sameSite, "none");
+    }
+    assert.equal(res.clearedCookies.some(({ name }) => name === OAUTH_STATE_COOKIE), true);
+  } finally {
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+    if (previousVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = previousVercel;
+    if (previousCallbackUrl === undefined) delete process.env.GOOGLE_CALLBACK_URL;
+    else process.env.GOOGLE_CALLBACK_URL = previousCallbackUrl;
+  }
 });
 
 test("Google token verification rejects unverified email claims", async () => {

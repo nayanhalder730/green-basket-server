@@ -120,6 +120,11 @@ function sendOAuthError(req, res, statusCode, errorCode, message) {
   return res.redirect(302, redirectUrl.toString());
 }
 
+function logGoogleOAuthStage(stage, outcome) {
+  // Keep diagnostics useful while excluding OAuth parameters, user data and tokens.
+  console.info("Google OAuth callback", { stage, outcome });
+}
+
 function isConstantTimeEqual(a, b) {
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
@@ -885,6 +890,14 @@ export async function googleAuthCallback(req, res, next) {
     const { code, state, error: oauthError } = req.query || {};
     const storedState = req.cookies?.[OAUTH_STATE_COOKIE];
 
+    logGoogleOAuthStage("callback_received", "started");
+    logGoogleOAuthStage("callback_parameters", {
+      hasCode: typeof code === "string" && Boolean(code),
+      hasState: typeof state === "string" && Boolean(state),
+      hasStateCookie: typeof storedState === "string" && Boolean(storedState),
+      providerReturnedError: Boolean(oauthError),
+    });
+
     clearOAuthStateCookie(res);
 
     if (oauthError) {
@@ -904,6 +917,7 @@ export async function googleAuthCallback(req, res, next) {
       !storedState ||
       !isConstantTimeEqual(state, storedState)
     ) {
+      logGoogleOAuthStage("state_validation", "failed");
       return sendOAuthError(
         req,
         res,
@@ -912,6 +926,7 @@ export async function googleAuthCallback(req, res, next) {
         "Invalid or expired OAuth state. Please try signing in again."
       );
     }
+    logGoogleOAuthStage("state_validation", "passed");
 
     if (typeof code !== "string" || !code.trim()) {
       return sendOAuthError(
@@ -926,7 +941,9 @@ export async function googleAuthCallback(req, res, next) {
     let googleProfile;
     try {
       googleProfile = await verifyGoogleAuthCode(code);
+      logGoogleOAuthStage("google_identity_verification", "passed");
     } catch (err) {
+      logGoogleOAuthStage("google_identity_verification", "failed");
       const status = err instanceof ApiError ? err.statusCode : 401;
       const msg =
         err instanceof ApiError
@@ -988,8 +1005,15 @@ export async function googleAuthCallback(req, res, next) {
         isActive: true,
       });
     }
+    logGoogleOAuthStage("account_resolution", "passed");
 
-    await issueUserSession(res, user);
+    try {
+      await issueUserSession(res, user);
+      logGoogleOAuthStage("jwt_cookie_issuance", "passed");
+    } catch {
+      logGoogleOAuthStage("jwt_cookie_issuance", "failed");
+      throw new ApiError(500, "Google sign-in could not establish a session.");
+    }
 
     if (wantsJsonResponse(req)) {
       return res.status(200).json({
@@ -1001,6 +1025,7 @@ export async function googleAuthCallback(req, res, next) {
       });
     }
 
+    logGoogleOAuthStage("frontend_redirect", "passed");
     return res.redirect(302, `${getClientBaseUrl()}/auth/callback`);
   } catch (error) {
     if (error?.code === 11000) {

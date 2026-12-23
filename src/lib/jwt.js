@@ -163,8 +163,12 @@ export function hashRefreshToken(token) {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
+function isProductionRuntime() {
+  return process.env.NODE_ENV === "production" || process.env.VERCEL === "1";
+}
+
 function buildCookieOptions({ path = "/", maxAge } = {}) {
-  const isProduction = process.env.NODE_ENV === "production";
+  const isProduction = isProductionRuntime();
 
   const options = {
     httpOnly: true,
@@ -222,7 +226,7 @@ export function clearAuthCookies(res) {
 }
 
 function buildOAuthStateCookieOptions(maxAge) {
-  const isProduction = process.env.NODE_ENV === "production";
+  const isProduction = isProductionRuntime();
 
   const options = {
     httpOnly: true,

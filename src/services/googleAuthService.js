@@ -110,6 +110,10 @@ export async function verifyGoogleAuthCode(code) {
     const tokenResponse = await client.getToken(code.trim());
     tokens = tokenResponse?.tokens;
   } catch {
+    console.warn("Google OAuth stage failed", {
+      stage: "authorization_code_exchange",
+      reason: "provider_rejected_or_unavailable",
+    });
     throw new ApiError(
       401,
       "Invalid or expired Google authorization credentials."
@@ -117,6 +121,10 @@ export async function verifyGoogleAuthCode(code) {
   }
 
   if (!tokens?.id_token) {
+    console.warn("Google OAuth stage failed", {
+      stage: "authorization_code_exchange",
+      reason: "id_token_missing",
+    });
     throw new ApiError(
       401,
       "Google authentication failed: ID token was not returned."
@@ -131,6 +139,10 @@ export async function verifyGoogleAuthCode(code) {
     });
     payload = ticket.getPayload();
   } catch {
+    console.warn("Google OAuth stage failed", {
+      stage: "id_token_verification",
+      reason: "provider_token_rejected",
+    });
     throw new ApiError(
       401,
       "Google authentication failed: invalid or expired ID token."
