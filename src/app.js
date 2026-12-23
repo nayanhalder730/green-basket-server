@@ -1,6 +1,9 @@
 import express from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
+import { connectDB } from "./config/db.js";
+import ApiError from "./utils/ApiError.js";
+import { databaseConnectionMiddleware } from "./middleware/databaseConnectionMiddleware.js";
 import authRoutes from "./routes/authRoutes.js";
 import storeRoutes from "./routes/storeRoutes.js";
 import productRoutes from "./routes/productRoutes.js";
@@ -28,6 +31,37 @@ app.use(
   })
 );
 
+const DATABASE_UNAVAILABLE_MESSAGE =
+  "Database service is temporarily unavailable. Please try again later.";
+
+// Keep liveness independent of MongoDB so the platform can still observe the
+// Express process when the database is unavailable.
+app.get("/api/health", (req, res) => {
+  res.status(200).json({
+    success: true,
+    status: "ok",
+    environment: process.env.NODE_ENV || "development",
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.get("/api/health/ready", async (_req, res, next) => {
+  try {
+    await connectDB();
+    return res.status(200).json({
+      success: true,
+      status: "ready",
+      database: "connected",
+    });
+  } catch {
+    return next(new ApiError(503, DATABASE_UNAVAILABLE_MESSAGE));
+  }
+});
+
+// Local src/server.js connects before listen(). Vercel invokes this exported
+// app directly, so ensure a shared MongoDB connection before API handlers run.
+app.use(databaseConnectionMiddleware);
+
 // Stripe requires the exact unparsed body to verify webhook signatures.
 app.post(
   "/api/payments/webhook",
@@ -52,15 +86,6 @@ app.use("/api/admin/managers", adminManagerRoutes);
 app.use("/api/admin/stores", adminStoreRoutes);
 app.use("/api/admin/products", adminProductRoutes);
 app.use("/api/admin/transactions", adminTransactionRoutes);
-
-app.get("/api/health", (req, res) => {
-  res.status(200).json({
-    success: true,
-    status: "ok",
-    environment: process.env.NODE_ENV || "development",
-    timestamp: new Date().toISOString(),
-  });
-});
 
 app.use((req, res) => {
   res.status(404).json({
