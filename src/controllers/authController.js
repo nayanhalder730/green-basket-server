@@ -43,6 +43,8 @@ import {
 
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PROFILE_UPDATE_FIELDS = Object.freeze(["name", "avatarUrl", "phone"]);
+const PROFILE_PHONE_PATTERN = /^\+?[0-9][0-9\s\-()]{6,19}$/;
 
 function getRefreshTokenExpiryDate() {
   const durationMs = parseDurationToMs(
@@ -720,6 +722,127 @@ export async function getMe(req, res) {
       user: req.user,
     },
   });
+}
+
+function validateProfileUpdate(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new ApiError(400, "Profile details must be an object.");
+  }
+
+  const unexpectedFields = Object.keys(body).filter(
+    (field) => !PROFILE_UPDATE_FIELDS.includes(field)
+  );
+  if (unexpectedFields.length > 0) {
+    throw new ApiError(
+      400,
+      `Unexpected profile field(s): ${unexpectedFields.join(", ")}.`
+    );
+  }
+  if (Object.keys(body).length === 0) {
+    throw new ApiError(400, "Provide at least one profile field to update.");
+  }
+
+  const update = {};
+  if (Object.hasOwn(body, "name")) {
+    if (typeof body.name !== "string") {
+      throw new ApiError(400, "Name must be a string.");
+    }
+    const name = body.name.trim();
+    if (name.length < 2 || name.length > 80) {
+      throw new ApiError(400, "Name must be between 2 and 80 characters.");
+    }
+    update.name = name;
+  }
+
+  if (Object.hasOwn(body, "avatarUrl")) {
+    if (body.avatarUrl === null) {
+      update.avatarUrl = null;
+    } else if (typeof body.avatarUrl === "string") {
+      const avatarUrl = body.avatarUrl.trim();
+      if (!avatarUrl) {
+        update.avatarUrl = null;
+      } else {
+        let parsedUrl;
+        try {
+          parsedUrl = new URL(avatarUrl);
+        } catch {
+          throw new ApiError(400, "Profile photo must be a valid HTTP or HTTPS URL.");
+        }
+        if (
+          !["http:", "https:"].includes(parsedUrl.protocol) ||
+          !parsedUrl.hostname ||
+          parsedUrl.username ||
+          parsedUrl.password
+        ) {
+          throw new ApiError(400, "Profile photo must be a valid HTTP or HTTPS URL.");
+        }
+        update.avatarUrl = parsedUrl.toString();
+      }
+    } else {
+      throw new ApiError(400, "Profile photo URL must be a string or null.");
+    }
+  }
+
+  if (Object.hasOwn(body, "phone")) {
+    if (body.phone === null) {
+      update.phone = null;
+    } else if (typeof body.phone === "string") {
+      const phone = body.phone.trim();
+      if (!phone) {
+        update.phone = null;
+      } else if (phone.length > 20 || !PROFILE_PHONE_PATTERN.test(phone)) {
+        throw new ApiError(400, "Please provide a valid phone number.");
+      } else {
+        update.phone = phone;
+      }
+    } else {
+      throw new ApiError(400, "Phone must be a string or null.");
+    }
+  }
+
+  return update;
+}
+
+/**
+ * PATCH /api/auth/me
+ * Update only the authenticated customer's or admin's personal profile.
+ */
+export async function updateMyProfile(req, res, next) {
+  try {
+    const userId = req.user?.id;
+    if (!userId) {
+      throw new ApiError(401, "Authentication is required.");
+    }
+
+    const update = validateProfileUpdate(req.body);
+    const user = await User.findById(userId);
+    if (!user) {
+      throw new ApiError(404, "User account was not found.");
+    }
+    if (!user.isActive) {
+      throw new ApiError(403, "Account is deactivated.");
+    }
+    if (
+      ![
+        USER_ROLES.CUSTOMER,
+        USER_ROLES.STORE_MANAGER,
+        USER_ROLES.ADMIN,
+      ].includes(user.role)
+    ) {
+      throw new ApiError(403, "Profile updates are not available for this role.");
+    }
+
+    Object.assign(user, update);
+    await user.save();
+
+    return res.status(200).json({
+      success: true,
+      message: "Profile updated successfully.",
+      data: { user: user.toPublicJSON() },
+    });
+  } catch (error) {
+    return next(error);
+  }
 }
 
 /**

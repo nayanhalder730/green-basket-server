@@ -1,5 +1,6 @@
 import { Router } from "express";
 import {
+  createBuyNowStripeCheckoutSession,
   createStripeCheckoutSession,
 } from "../controllers/orderController.js";
 import { getPaymentResult } from "../controllers/paymentController.js";
@@ -11,6 +12,7 @@ const router = Router();
 const customerOnly = [authenticate, authorizeRoles(USER_ROLES.CUSTOMER)];
 
 router.post("/checkout-session", ...customerOnly, createStripeCheckoutSession);
+router.post("/buy-now/checkout-session", ...customerOnly, createBuyNowStripeCheckoutSession);
 router.get("/success", ...customerOnly, (req, res, next) =>
   getPaymentResult(req, res, next, "success")
 );

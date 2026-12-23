@@ -10,9 +10,12 @@ import {
   refresh,
   register,
   resetPassword,
+  updateMyProfile,
 } from "../controllers/authController.js";
 import { authenticate } from "../middleware/authMiddleware.js";
+import { authorizeRoles } from "../middleware/roleMiddleware.js";
 import { createRateLimiter } from "../middleware/rateLimitMiddleware.js";
+import { USER_ROLES } from "../utils/constants.js";
 
 const router = Router();
 
@@ -81,6 +84,12 @@ router.post("/login", loginLimiter, login);
 router.post("/refresh", refreshLimiter, refresh);
 router.post("/logout", logout);
 router.get("/me", authenticate, getMe);
+router.patch(
+  "/me",
+  authenticate,
+  authorizeRoles(USER_ROLES.CUSTOMER, USER_ROLES.STORE_MANAGER, USER_ROLES.ADMIN),
+  updateMyProfile
+);
 router.get("/google", googleAuthLimiter, googleAuthStart);
 router.get("/google/callback", googleAuthLimiter, googleAuthCallback);
 router.post(

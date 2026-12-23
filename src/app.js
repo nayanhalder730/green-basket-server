@@ -11,6 +11,7 @@ import adminDashboardRoutes from "./routes/adminDashboardRoutes.js";
 import adminManagerRoutes from "./routes/adminManagerRoutes.js";
 import adminStoreRoutes from "./routes/adminStoreRoutes.js";
 import adminProductRoutes from "./routes/adminProductRoutes.js";
+import adminTransactionRoutes from "./routes/adminTransactionRoutes.js";
 import paymentRoutes from "./routes/paymentRoutes.js";
 import aiRoutes from "./routes/aiRoutes.js";
 import uploadRoutes from "./routes/uploadRoutes.js";
@@ -50,6 +51,7 @@ app.use("/api/admin/dashboard", adminDashboardRoutes);
 app.use("/api/admin/managers", adminManagerRoutes);
 app.use("/api/admin/stores", adminStoreRoutes);
 app.use("/api/admin/products", adminProductRoutes);
+app.use("/api/admin/transactions", adminTransactionRoutes);
 
 app.get("/api/health", (req, res) => {
   res.status(200).json({

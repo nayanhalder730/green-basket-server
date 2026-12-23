@@ -16,6 +16,7 @@ import ApiError from "../utils/ApiError.js";
 import { getDeliveryFee } from "../config/orderConfig.js";
 import { getStripeConfig } from "../config/stripeConfig.js";
 import { stripeGateway } from "../services/stripeService.js";
+import { createInvoicePdf } from "../services/invoicePdfService.js";
 
 const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
 const PHONE_PATTERN = /^\+?[0-9][0-9\s\-()]{6,19}$/;
@@ -422,6 +423,8 @@ function serializeCustomerSummary(customer) {
 function serializeOrderForResponse(order, store) {
   return {
     ...order.toPublicJSON(),
+    isDirectPurchase:
+      order.paymentMethod === PAYMENT_METHODS.STRIPE && !order.stripeCartId,
     store: serializeStoreSummary(store),
   };
 }
@@ -714,6 +717,26 @@ function buildStripeCheckoutKey(customerId, cart, deliveryInfo) {
     .digest("hex");
 }
 
+function isAmbiguousStripeCheckoutFailure(error) {
+  const status = Number.isInteger(error?.statusCode)
+    ? error.statusCode
+    : Number.isInteger(error?.status)
+      ? error.status
+      : Number.isInteger(error?.raw?.statusCode)
+        ? error.raw.statusCode
+        : undefined;
+  const transportCode = String(error?.code || "").toUpperCase();
+  const stripeType = String(error?.type || error?.name || "");
+
+  return (
+    status === 408 ||
+    (Number.isInteger(status) && status >= 500) ||
+    /CONNECTION|TIMEOUT/i.test(stripeType) ||
+    /ECONN|ETIMEDOUT|EAI_AGAIN|ENOTFOUND/.test(transportCode) ||
+    error instanceof TypeError
+  );
+}
+
 function getStripeSessionAmount(order) {
   return Math.round(order.totalAmount * 100);
 }
@@ -790,7 +813,6 @@ async function createOrRetrieveStripeSession(order, stripeConfig) {
   session = await stripeGateway.createCheckoutSession(
     {
       mode: "payment",
-      payment_method_types: ["card"],
       client_reference_id: String(order._id),
       metadata,
       payment_intent_data: { metadata },
@@ -1016,17 +1038,63 @@ export async function createStripeCheckoutSession(req, res, next) {
   return createOrder(req, res, next, PAYMENT_METHODS.STRIPE);
 }
 
+export async function createBuyNowCodOrder(req, res, next) {
+  return createOrder(req, res, next, PAYMENT_METHODS.COD, true);
+}
+
+export async function createBuyNowStripeCheckoutSession(req, res, next) {
+  return createOrder(req, res, next, PAYMENT_METHODS.STRIPE, true);
+}
+
+export async function getCheckoutQuote(req, res, next) {
+  try {
+    const customerId = requireCustomerId(req);
+    const body = getBody(req);
+    assertAllowedFields(body, ["productId", "quantity"], "Unexpected field(s) in checkout quote request");
+
+    let storeId;
+    let cartItems;
+    if (body.productId !== undefined || body.quantity !== undefined) {
+      const productId = requireObjectId(body.productId, "product id");
+      if (!isPositiveInteger(body.quantity)) {
+        throw new ApiError(400, "quantity must be a positive integer.");
+      }
+      const product = await Product.findById(productId);
+      if (!product?.storeId) throw new ApiError(409, "This product is no longer available.");
+      storeId = String(product.storeId);
+      cartItems = [{ productId, quantity: body.quantity }];
+    } else {
+      const cart = await Cart.findOne({ userId: customerId });
+      ({ storeId, items: cartItems } = validateCartForOrder(cart));
+    }
+
+    const store = await Store.findById(storeId);
+    if (!store || !store.isActive) throw new ApiError(409, "The selected store is currently unavailable.");
+    const products = await Product.find({ _id: { $in: cartItems.map((item) => item.productId) } });
+    const productsById = new Map((products || []).map((product) => [String(product._id), product]));
+    const quote = buildOrderSnapshot({ cartItems, productsById, storeId });
+    return res.status(200).json({ success: true, data: { quote: { storeId, ...quote } } });
+  } catch (error) {
+    return next(mapOrderError(error));
+  }
+}
+
 export async function createOrder(
   req,
   res,
   next,
-  forcedPaymentMethod = null
+  forcedPaymentMethod = null,
+  buyNow = false
 ) {
   try {
     const customerId = requireCustomerId(req);
     const body = getBody(req);
 
-    assertAllowedBodyFields(body);
+    assertAllowedFields(
+      body,
+      buyNow ? ["deliveryInfo", "productId", "quantity"] : CREATE_ORDER_FIELDS,
+      "Unexpected field(s) in order request"
+    );
     const paymentMethod =
       forcedPaymentMethod || validatePaymentMethod(body.paymentMethod);
     if (
@@ -1043,12 +1111,29 @@ export async function createOrder(
     const stripeConfig =
       paymentMethod === PAYMENT_METHODS.STRIPE ? getStripeConfig() : null;
 
-    const cart = await Cart.findOne({ userId: customerId });
-    const { storeId, items: cartItems } = validateCartForOrder(cart);
+    const cart = buyNow ? null : await Cart.findOne({ userId: customerId });
+    let storeId;
+    let cartItems;
+    if (buyNow) {
+      const productId = requireObjectId(body.productId, "product id");
+      if (!isPositiveInteger(body.quantity)) {
+        throw new ApiError(400, "quantity must be a positive integer.");
+      }
+      const product = await Product.findById(productId);
+      if (!product || !product.storeId) {
+        throw new ApiError(409, "This product is no longer available.");
+      }
+      storeId = String(product.storeId);
+      cartItems = [{ productId, quantity: body.quantity }];
+    } else {
+      ({ storeId, items: cartItems } = validateCartForOrder(cart));
+    }
 
     const stripeCheckoutKey =
       paymentMethod === PAYMENT_METHODS.STRIPE
-        ? buildStripeCheckoutKey(customerId, cart, deliveryInfo)
+        ? buyNow
+          ? crypto.createHash("sha256").update(JSON.stringify({ customerId, productId: cartItems[0].productId, quantity: cartItems[0].quantity, deliveryInfo })).digest("hex")
+          : buildStripeCheckoutKey(customerId, cart, deliveryInfo)
         : undefined;
 
     if (stripeCheckoutKey) {
@@ -1122,7 +1207,7 @@ export async function createOrder(
         paymentStatus: PAYMENT_STATUSES.PAID,
       });
       if (paidOrder) {
-        const clearedCart = await Cart.findOneAndUpdate(
+        const clearedCart = buyNow || await Cart.findOneAndUpdate(
           buildCartSnapshotFilter(cart, customerId),
           { $set: { storeId: null, items: [] } },
           { new: true }
@@ -1218,7 +1303,7 @@ export async function createOrder(
             paidAt: null,
             stripeCheckoutKey,
             stripeCartId:
-              paymentMethod === PAYMENT_METHODS.STRIPE ? cart._id : null,
+              paymentMethod === PAYMENT_METHODS.STRIPE && !buyNow ? cart._id : null,
             currency: stripeCurrency,
             status: ORDER_STATUSES.PENDING,
             statusHistory: [
@@ -1291,7 +1376,7 @@ export async function createOrder(
 
       // Clear COD carts only after order creation and stock reservation; Stripe
       // carts are cleared later by the verified payment webhook.
-      const clearedCart = await Cart.findOneAndUpdate(
+      const clearedCart = buyNow ? true : await Cart.findOneAndUpdate(
         buildCartSnapshotFilter(cart, customerId),
         { $set: { storeId: null, items: [] } },
         { new: true }
@@ -1304,36 +1389,58 @@ export async function createOrder(
         );
       }
     } catch (error) {
-      // Compensate in reverse dependency order: remove the order if it was
-      // created, then restore every stock quantity that was deducted.
-      if (order) {
-        if (paymentMethod === PAYMENT_METHODS.STRIPE) {
-          let persistedOrder;
-          try {
-            persistedOrder = await Order.findOne({
-              _id: order._id,
-              customerId,
-            });
-          } catch {
-            throw new ApiError(
-              500,
-              "Unable to verify Stripe order state. Please contact support."
-            );
-          }
-
-          if (
-            persistedOrder &&
-            (persistedOrder.stripeCheckoutSessionId ||
-              persistedOrder.status !== ORDER_STATUSES.PENDING ||
-              persistedOrder.paymentStatus !== PAYMENT_STATUSES.UNPAID)
-          ) {
-            throw new ApiError(
-              409,
-              "Stripe order state changed during checkout. Check the order before retrying."
-            );
-          }
+      if (order && paymentMethod === PAYMENT_METHODS.STRIPE) {
+        // Keep the order and its stock reservation for every Stripe failure.
+        // A rejection can be retried on the same order, while a timeout may
+        // have created a provider session whose response was lost. The stable
+        // Stripe idempotency key prevents creating a second session.
+        let persistedOrder;
+        try {
+          persistedOrder = await Order.findOne({
+            _id: order._id,
+            customerId,
+          });
+        } catch {
+          throw new ApiError(
+            503,
+            "Stripe checkout could not be verified. Check your customer orders before trying again."
+          );
         }
 
+        if (!persistedOrder) {
+          throw new ApiError(
+            503,
+            "GreenBasket could not verify the saved order. Check your customer orders before trying again."
+          );
+        }
+
+        if (
+          (persistedOrder.stripeCheckoutSessionId ||
+            persistedOrder.status !== ORDER_STATUSES.PENDING ||
+            persistedOrder.paymentStatus !== PAYMENT_STATUSES.UNPAID)
+        ) {
+          throw new ApiError(
+            409,
+            "Stripe order state changed during checkout. Check the order before retrying."
+          );
+        }
+
+        if (isAmbiguousStripeCheckoutFailure(error)) {
+          throw new ApiError(
+            error?.status === 408 ? 504 : 503,
+            "Stripe checkout could not be confirmed. Your order is saved; check your customer orders before trying again."
+          );
+        }
+
+        throw new ApiError(
+          502,
+          "Stripe could not create a checkout session. Your order is saved; retry checkout from your customer orders."
+        );
+      }
+
+      // COD failures can be rolled back because no external payment session
+      // exists. Stripe orders above are intentionally retained for recovery.
+      if (order) {
         try {
           await Order.deleteOne({ _id: order._id, customerId });
         } catch (rollbackError) {
@@ -1432,6 +1539,33 @@ export async function getMyOrderDetails(req, res, next) {
         order: serializeOrderForResponse(order, store),
       },
     });
+  } catch (error) {
+    return next(mapOrderError(error));
+  }
+}
+
+/** Return an invoice only for a paid order owned by the authenticated customer. */
+export async function getMyPaidOrderInvoice(req, res, next) {
+  try {
+    const customerId = requireCustomerId(req);
+    const orderId = requireObjectId(req.params?.id, "orderId");
+    const order = await Order.findOne({ _id: orderId, customerId });
+    if (!order) throw new ApiError(404, "Order not found.");
+    if (order.paymentStatus !== PAYMENT_STATUSES.PAID || order.status === ORDER_STATUSES.CANCELLED) {
+      throw new ApiError(409, "An invoice is available only for a paid, active order.");
+    }
+    const store = await Store.findById(String(order.storeId));
+    const safeOrder = serializeOrderForResponse(order, store);
+    const pdf = createInvoicePdf({
+      order: safeOrder,
+      customer: { name: req.user?.name ?? order.deliveryInfo?.name ?? null, email: req.user?.email ?? null },
+    });
+    const invoiceSuffix = String(order.orderNumber ?? orderId).replace(/[^a-zA-Z0-9_-]/g, "-");
+    return res
+      .status(200)
+      .set("Content-Type", "application/pdf")
+      .set("Content-Disposition", `attachment; filename="GreenBasket-Invoice-${invoiceSuffix}.pdf"`)
+      .send(pdf);
   } catch (error) {
     return next(mapOrderError(error));
   }

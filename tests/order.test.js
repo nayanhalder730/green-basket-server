@@ -14,10 +14,15 @@ import Product from "../src/models/Product.js";
 import Store from "../src/models/Store.js";
 import User from "../src/models/User.js";
 import {
+  createStripeCheckoutSession,
+  getCheckoutQuote,
+  getMyPaidOrderInvoice,
   getMyOrders,
 } from "../src/controllers/orderController.js";
+import { getPaymentResult, stripeWebhook } from "../src/controllers/paymentController.js";
 import { signAccessToken } from "../src/lib/jwt.js";
 import { stripeGateway } from "../src/services/stripeService.js";
+import { createInvoicePdf } from "../src/services/invoicePdfService.js";
 
 process.env.JWT_ACCESS_SECRET = "unit-test-access-secret";
 process.env.JWT_ACCESS_EXPIRES_IN = "15m";
@@ -734,6 +739,15 @@ function createRes() {
       return this;
     },
     json(payload) {
+      this.body = payload;
+      return this;
+    },
+    headers: {},
+    set(name, value) {
+      this.headers[name] = value;
+      return this;
+    },
+    send(payload) {
       this.body = payload;
       return this;
     },
@@ -1563,7 +1577,7 @@ test("Stripe Checkout uses server prices, keeps the cart pending, and reuses an 
 
   const { params, options } = stripe.calls.createCheckoutSession[0];
   assert.equal(params.mode, "payment");
-  assert.equal(params.payment_method_types[0], "card");
+  assert.equal(Object.hasOwn(params, "payment_method_types"), false);
   assert.equal(params.line_items[0].price_data.unit_amount, 10000);
   assert.equal(params.line_items[0].quantity, 2);
   assert.equal(params.line_items[1].price_data.unit_amount, 6000);
@@ -1661,32 +1675,109 @@ test("Stripe Checkout requires an authenticated customer", async (t) => {
   assert.equal(forbidden.status, 403);
 });
 
-test("Stripe Checkout session creation failure removes the order and restores stock", async (t) => {
-  configureStripeTest();
+test("Stripe session rejection preserves its order and safely retries with the same order idempotency key", async () => {
+  const stripe = configureStripeTest();
   const customer = makeUserDoc("customer");
   const fixture = await setupCheckoutFixture({
     customer,
     productOverrides: [{ stock: 5 }],
     cartQuantities: [2],
   });
-  stripeGateway.createCheckoutSession = async () => {
-    throw new Error("simulated Stripe outage");
+  const createSession = stripeGateway.createCheckoutSession;
+  let rejectOnce = true;
+  stripeGateway.createCheckoutSession = async (...args) => {
+    if (rejectOnce) {
+      rejectOnce = false;
+      const error = new Error("simulated Stripe request rejection");
+      error.name = "StripeInvalidRequestError";
+      error.type = "StripeInvalidRequestError";
+      error.statusCode = 400;
+      throw error;
+    }
+    return createSession(...args);
   };
-  const call = createHttpClient(await startTestServer(t));
-
-  const response = await call("/api/payments/checkout-session", {
-    method: "POST",
-    token: signAccessToken(customer),
+  const req = {
+    user: { id: String(customer._id) },
     body: { deliveryInfo: { ...VALID_DELIVERY } },
-  });
-  assert.equal(response.status, 500);
-  const payload = await response.json();
-  assert.equal(payload.message, "Unable to complete the order request.");
-  assert.ok(!JSON.stringify(payload).includes("simulated Stripe outage"));
-  assert.equal(fixture.orderMock.orders.length, 0);
-  assert.equal(fixture.products[0].stock, 5);
+  };
+  const failed = await invoke(createStripeCheckoutSession, req);
+  assert.equal(failed.nextError.statusCode, 502);
+  assert.match(failed.nextError.message, /order is saved/i);
+  assert.ok(!String(failed.nextError.message).includes("simulated Stripe request rejection"));
+  assert.equal(fixture.orderMock.orders.length, 1);
+  assert.equal(fixture.orderMock.calls.deleteOne.length, 0);
+  assert.equal(fixture.products[0].stock, 3);
   assert.equal(fixture.cart.items.length, 1);
   assert.equal(fixture.cartMock.calls.findOneAndUpdate.length, 0);
+
+  const savedOrderId = String(fixture.orderMock.orders[0]._id);
+  const retry = await invoke(createStripeCheckoutSession, req);
+  assert.equal(retry.res.statusCode, 200);
+  assert.equal(retry.res.body.data.order.id, savedOrderId);
+  assert.equal(fixture.orderMock.orders.length, 1);
+  assert.equal(fixture.products[0].stock, 3);
+  assert.equal(stripe.calls.createCheckoutSession.length, 1);
+  assert.equal(Object.hasOwn(stripe.calls.createCheckoutSession[0].params, "payment_method_types"), false);
+  assert.equal(
+    stripe.calls.createCheckoutSession[0].options.idempotencyKey,
+    `greenbasket-order-${savedOrderId}`
+  );
+});
+
+test("ambiguous Stripe timeout preserves the order and retry recovers the provider session", async () => {
+  const stripe = configureStripeTest();
+  const customer = makeUserDoc("customer");
+  const fixture = await setupCheckoutFixture({ customer, productOverrides: [{ stock: 5 }], cartQuantities: [2] });
+  const createSession = stripeGateway.createCheckoutSession;
+  let first = true;
+  let providerSession = null;
+  stripeGateway.createCheckoutSession = async (...args) => {
+    if (providerSession) return providerSession;
+    providerSession = await createSession(...args);
+    if (first) {
+      first = false;
+      const error = new Error("provider timeout");
+      error.name = "StripeConnectionError";
+      throw error;
+    }
+    return providerSession;
+  };
+  const req = { user: { id: String(customer._id) }, body: { deliveryInfo: { ...VALID_DELIVERY } } };
+  const response = await invoke(createStripeCheckoutSession, req);
+  assert.equal(response.nextError.statusCode, 503);
+  assert.match(response.nextError.message, /order is saved/i);
+  assert.equal(fixture.orderMock.orders.length, 1);
+  assert.equal(fixture.products[0].stock, 3);
+  assert.equal(fixture.orderMock.calls.deleteOne.length, 0);
+  assert.equal(fixture.cart.items.length, 1);
+  const recovered = await invoke(createStripeCheckoutSession, req);
+  assert.equal(recovered.res.statusCode, 200);
+  assert.equal(recovered.res.body.data.checkoutSession.id, providerSession.id);
+  assert.equal(fixture.orderMock.orders.length, 1);
+  assert.equal(fixture.products[0].stock, 3);
+});
+
+test("checkout quote uses current server prices and does not reserve stock or mutate the cart", async () => {
+  delete process.env.DELIVERY_FEE;
+  const customer = makeUserDoc("customer");
+  const fixture = await setupCheckoutFixture({
+    customer,
+    productOverrides: [{ price: 120, discountPrice: 100, stock: 5 }],
+    cartQuantities: [2],
+  });
+  const { res, nextError } = await invoke(getCheckoutQuote, {
+    user: { id: String(customer._id) },
+    body: {},
+  });
+  assert.equal(nextError, undefined);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.data.quote.subtotal, 240);
+  assert.equal(res.body.data.quote.discountAmount, 40);
+  assert.equal(res.body.data.quote.deliveryFee, 60);
+  assert.equal(res.body.data.quote.totalAmount, 260);
+  assert.equal(fixture.products[0].stock, 5);
+  assert.equal(fixture.orderMock.orders.length, 0);
+  assert.equal(fixture.cart.items.length, 1);
 });
 
 test("Stripe Checkout rejects missing credentials before mutating stock or orders", async (t) => {
@@ -3157,6 +3248,163 @@ test("HTTP repeated and concurrent cancellation restores stock at most once", as
     assert.equal(fixture.productMock.calls.updateOne.length, 2);
     assert.equal(fixture.orderMock.calls.findOneAndUpdate.length, 1);
   }
+});
+
+test("paid invoice endpoint returns a PDF only for the owning customer and eligible order", async () => {
+  const customer = makeUserDoc("customer");
+  const otherCustomer = makeUserDoc("customer");
+  const store = makeStore();
+  const paidOrder = makeOrderDoc({
+    customerId: customer._id,
+    storeId: store._id,
+    paymentMethod: PAYMENT_METHODS.STRIPE,
+    paymentStatus: PAYMENT_STATUSES.PAID,
+    transactionId: "pi_test_invoice",
+    paidAt: new Date("2026-12-23T08:00:00.000Z"),
+    currency: "usd",
+  });
+  installOrderMock([paidOrder]);
+  installStoreMock([store]);
+  installUserMock([customer, otherCustomer]);
+  const ownInvoice = await invoke(getMyPaidOrderInvoice, {
+    user: { id: String(customer._id), name: customer.name, email: customer.email },
+    params: { id: String(paidOrder._id) },
+  });
+  assert.equal(ownInvoice.res.statusCode, 200);
+  assert.equal(ownInvoice.res.headers["Content-Type"], "application/pdf");
+  assert.match(ownInvoice.res.headers["Content-Disposition"], /^attachment; filename="GreenBasket-Invoice-GB-/);
+  assert.ok(Buffer.isBuffer(ownInvoice.res.body));
+  assert.equal(ownInvoice.res.body.subarray(0, 5).toString("ascii"), "%PDF-");
+  assert.match(ownInvoice.res.body.toString("ascii"), /pi_test_invoice/);
+
+  const foreignInvoice = await invoke(getMyPaidOrderInvoice, {
+    user: { id: String(otherCustomer._id), name: otherCustomer.name, email: otherCustomer.email },
+    params: { id: String(paidOrder._id) },
+  });
+  assert.equal(foreignInvoice.nextError.statusCode, 404);
+
+  paidOrder.paymentStatus = PAYMENT_STATUSES.UNPAID;
+  const unpaidInvoice = await invoke(getMyPaidOrderInvoice, {
+    user: { id: String(customer._id), name: customer.name, email: customer.email },
+    params: { id: String(paidOrder._id) },
+  });
+  assert.equal(unpaidInvoice.nextError.statusCode, 409);
+
+  paidOrder.paymentStatus = PAYMENT_STATUSES.FAILED;
+  const failedInvoice = await invoke(getMyPaidOrderInvoice, {
+    user: { id: String(customer._id), name: customer.name, email: customer.email },
+    params: { id: String(paidOrder._id) },
+  });
+  assert.equal(failedInvoice.nextError.statusCode, 409);
+
+  paidOrder.paymentStatus = PAYMENT_STATUSES.PAID;
+  paidOrder.status = ORDER_STATUSES.CANCELLED;
+  const cancelledInvoice = await invoke(getMyPaidOrderInvoice, {
+    user: { id: String(customer._id), name: customer.name, email: customer.email },
+    params: { id: String(paidOrder._id) },
+  });
+  assert.equal(cancelledInvoice.nextError.statusCode, 409);
+});
+
+test("invoice PDF is generated from persisted order fields with genuine PDF structure", () => {
+  const order = makeOrderDoc({
+    paymentMethod: PAYMENT_METHODS.STRIPE,
+    paymentStatus: PAYMENT_STATUSES.PAID,
+    transactionId: "pi_persisted_record",
+    paidAt: new Date("2026-12-23T08:00:00.000Z"),
+    currency: "usd",
+  }).toPublicJSON();
+  const pdf = createInvoicePdf({ order, customer: { name: "Persisted Buyer", email: "buyer@example.test" } });
+  const source = pdf.toString("ascii");
+  assert.equal(source.slice(0, 5), "%PDF-");
+  assert.match(source, /GreenBasket/);
+  assert.match(source, /Persisted Buyer/);
+  assert.match(source, /buyer@example\.test/);
+  assert.match(source, /pi_persisted_record/);
+  assert.match(source, /xref/);
+  assert.match(source, /Page 1 of 1/);
+});
+
+test("payment return details expose persisted order data without confirming unpaid orders", async () => {
+  const customer = makeUserDoc("customer");
+  const order = makeOrderDoc({
+    customerId: customer._id,
+    paymentMethod: PAYMENT_METHODS.STRIPE,
+    paymentStatus: PAYMENT_STATUSES.UNPAID,
+    transactionId: null,
+    paidAt: null,
+  });
+  installOrderMock([order]);
+  const { res, nextError } = await invoke((req, response, next) =>
+    getPaymentResult(req, response, next, "cancel"), {
+    user: { id: String(customer._id), name: customer.name, email: customer.email },
+    query: { order_id: String(order._id) },
+  });
+  assert.equal(nextError, undefined);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.data.paymentStatus, PAYMENT_STATUSES.UNPAID);
+  assert.equal(res.body.data.order.id, String(order._id));
+  assert.equal(res.body.data.order.items[0].quantity, order.items[0].quantity);
+  assert.equal(res.body.data.order.deliveryInfo.address, order.deliveryInfo.address);
+  assert.equal(res.body.data.order.transactionId, null);
+});
+
+test("verified payment webhook confirms once and duplicate delivery does not repeat payment or stock transitions", async () => {
+  configureStripeTest();
+  const customer = makeUserDoc("customer");
+  const fixture = await setupCheckoutFixture({ customer, productOverrides: [{ stock: 5 }], cartQuantities: [2] });
+  const checkout = await invoke(createStripeCheckoutSession, {
+    user: { id: String(customer._id) },
+    body: { deliveryInfo: { ...VALID_DELIVERY } },
+  });
+  const session = await stripeGateway.retrieveCheckoutSession(checkout.res.body.data.checkoutSession.id);
+  session.status = "complete";
+  session.payment_status = "paid";
+  session.payment_intent = "pi_test_once";
+  const event = { id: `evt_${oid().toHexString()}`, type: "checkout.session.completed", created: Math.floor(Date.now() / 1000), data: { object: session } };
+  const deliver = () => invoke(stripeWebhook, {
+    body: Buffer.from(JSON.stringify(event)),
+    get: (header) => header === "stripe-signature" ? "test-signature" : undefined,
+  });
+
+  const first = await deliver();
+  assert.equal(first.res.statusCode, 200);
+  assert.equal(fixture.orderMock.orders[0].paymentStatus, PAYMENT_STATUSES.PAID);
+  assert.equal(fixture.orderMock.orders[0].transactionId, "pi_test_once");
+  assert.ok(fixture.orderMock.orders[0].paidAt instanceof Date);
+  assert.equal(fixture.cart.items.length, 0);
+  const clearCount = fixture.cartMock.calls.findOneAndUpdate.length;
+
+  const duplicate = await deliver();
+  assert.equal(duplicate.res.statusCode, 200);
+  assert.equal(fixture.orderMock.orders[0].paymentStatus, PAYMENT_STATUSES.PAID);
+  assert.equal(fixture.products[0].stock, 3);
+  assert.equal(fixture.cartMock.calls.findOneAndUpdate.length, clearCount + 1);
+});
+
+test("expired Stripe session marks the saved order failed and restores stock once", async () => {
+  configureStripeTest();
+  const customer = makeUserDoc("customer");
+  const fixture = await setupCheckoutFixture({ customer, productOverrides: [{ stock: 5 }], cartQuantities: [2] });
+  const checkout = await invoke(createStripeCheckoutSession, {
+    user: { id: String(customer._id) },
+    body: { deliveryInfo: { ...VALID_DELIVERY } },
+  });
+  const session = await stripeGateway.retrieveCheckoutSession(checkout.res.body.data.checkoutSession.id);
+  session.status = "expired";
+  const event = { id: `evt_${oid().toHexString()}`, type: "checkout.session.expired", created: Math.floor(Date.now() / 1000), data: { object: session } };
+  const deliver = () => invoke(stripeWebhook, {
+    body: Buffer.from(JSON.stringify(event)),
+    get: (header) => header === "stripe-signature" ? "test-signature" : undefined,
+  });
+
+  assert.equal((await deliver()).res.statusCode, 200);
+  assert.equal(fixture.orderMock.orders[0].paymentStatus, PAYMENT_STATUSES.FAILED);
+  assert.equal(fixture.orderMock.orders[0].status, ORDER_STATUSES.CANCELLED);
+  assert.equal(fixture.products[0].stock, 5);
+  assert.equal((await deliver()).res.statusCode, 200);
+  assert.equal(fixture.products[0].stock, 5);
+  assert.equal(fixture.productMock.calls.updateOne.length, 1);
 });
 
 test("order controller maps unexpected database failures to a safe generic 500 error", async () => {

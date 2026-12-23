@@ -60,10 +60,9 @@ function buildOrderCartFilter(order) {
 
 async function clearPaidOrderCart(order) {
   if (!order.stripeCartId) {
-    throw new ApiError(
-      500,
-      "Paid Stripe order is missing its cart reference."
-    );
+    // Buy Now orders reserve only their selected product and intentionally do
+    // not mutate the customer's existing cart.
+    return;
   }
 
   await Cart.findOneAndUpdate(
@@ -441,6 +440,14 @@ export async function getPaymentResult(req, res, next, result) {
         orderNumber: order.orderNumber,
         orderStatus: order.status,
         paymentStatus: order.paymentStatus,
+        order: {
+          ...order.toPublicJSON(),
+          isDirectPurchase: order.paymentMethod === PAYMENT_METHODS.STRIPE && !order.stripeCartId,
+        },
+        customer: {
+          name: req.user?.name ?? order.deliveryInfo?.name ?? null,
+          email: req.user?.email ?? null,
+        },
       },
     });
   } catch (error) {

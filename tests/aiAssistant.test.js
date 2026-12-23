@@ -441,33 +441,153 @@ test("weekly grocery items map only to catalogue matches and flag unmatched ingr
   assert.equal(body.data.groceryList[1].availability, "not_listed");
 });
 
-test("Gemini provider failures are sanitized and timeouts use 504", async () => {
+test("Gemini provider failures log safe categories and preserve generic client errors", async () => {
   process.env.GEMINI_API_KEY = "unit-test-provider-failure-key";
+  const logs = [];
+  const originalConsoleError = console.error;
+  console.error = (...args) => logs.push(args);
+  const request = {
+    message: "hello",
+    history: [],
+    catalogue: { availableProducts: [], unavailableProducts: [] },
+  };
+
+  try {
+    let attempt = 0;
+    for (const [status, expectedCategory] of [
+      [401, "authentication_or_permission"],
+      [403, "authentication_or_permission"],
+      [429, "quota_or_rate_limit"],
+      [404, "model_unavailable"],
+      [503, "provider_unavailable"],
+      [400, "provider_error"],
+    ]) {
+      process.env.GEMINI_API_KEY = `unit-test-provider-failure-key-${attempt++}`;
+      let providerCalls = 0;
+      geminiClientFactory.create = () => ({
+        models: {
+          generateContent: async () => {
+            providerCalls += 1;
+            const error = new Error("private-provider-detail and request data");
+            error.status = status;
+            error.code = "private-provider-code";
+            throw error;
+          },
+        },
+      });
+
+      await assert.rejects(
+        geminiService.generateAssistantResponse(request),
+        (error) =>
+          error.statusCode === 503 &&
+          !error.message.includes("private-provider-detail")
+      );
+      const [, details] = logs.at(-1);
+      assert.equal(details.category, expectedCategory);
+      assert.equal(details.providerStatus, status);
+      assert.equal(details.model, "gemini-3.8-flash");
+      assert.doesNotMatch(JSON.stringify(details), /private|request data|key/i);
+      if (status < 500) assert.equal(providerCalls, 1);
+    }
+
+    process.env.GEMINI_API_KEY = "unit-test-provider-network-key";
+    geminiClientFactory.create = () => ({
+      models: {
+        generateContent: async () => {
+          const error = new Error("private network detail");
+          error.code = "ECONNRESET";
+          throw error;
+        },
+      },
+    });
+    await assert.rejects(geminiService.generateAssistantResponse(request), {
+      statusCode: 503,
+    });
+    assert.equal(logs.at(-1)[1].category, "network_error");
+
+    process.env.GEMINI_API_KEY = "unit-test-provider-timeout-key";
+    geminiClientFactory.create = () => ({
+      models: {
+        generateContent: async () => {
+          const error = new Error("private timeout details");
+          error.name = "TimeoutError";
+          throw error;
+        },
+      },
+    });
+    await assert.rejects(geminiService.generateAssistantResponse(request), {
+      statusCode: 504,
+    });
+    assert.equal(logs.at(-1)[1].category, "timeout");
+
+    assert.doesNotMatch(JSON.stringify(logs), /private|request data|unit-test-provider-failure-key/i);
+  } finally {
+    console.error = originalConsoleError;
+  }
+});
+
+test("Gemini retries a request timeout once and succeeds on the retry", async () => {
+  process.env.GEMINI_API_KEY = "unit-test-timeout-retry-key";
+  let attempts = 0;
   geminiClientFactory.create = () => ({
     models: {
       generateContent: async () => {
-        throw new Error("provider response contains private-provider-detail");
+        attempts += 1;
+        if (attempts === 1) {
+          const error = new Error("private timeout detail");
+          error.name = "TimeoutError";
+          throw error;
+        }
+        return { text: JSON.stringify(emptyAssistantResponse({ reply: "Recovered." })) };
       },
     },
   });
 
-  await assert.rejects(
-    geminiService.generateAssistantResponse({
-      message: "hello",
-      history: [],
-      catalogue: { availableProducts: [], unavailableProducts: [] },
-    }),
-    (error) =>
-      error.statusCode === 503 &&
-      !error.message.includes("private-provider-detail")
-  );
+  const result = await geminiService.generateAssistantResponse({
+    message: "hello",
+    history: [],
+    catalogue: { availableProducts: [], unavailableProducts: [] },
+  });
 
-  process.env.GEMINI_API_KEY = "unit-test-provider-timeout-key";
+  assert.equal(attempts, 2);
+  assert.equal(result.reply, "Recovered.");
+});
+
+test("Gemini retries a provider 504 once and succeeds on the retry", async () => {
+  process.env.GEMINI_API_KEY = "unit-test-504-retry-key";
+  let attempts = 0;
   geminiClientFactory.create = () => ({
     models: {
       generateContent: async () => {
-        const error = new Error("private timeout details");
-        error.name = "TimeoutError";
+        attempts += 1;
+        if (attempts === 1) {
+          const error = new Error("private upstream timeout detail");
+          error.status = 504;
+          throw error;
+        }
+        return { text: JSON.stringify(emptyAssistantResponse({ reply: "Recovered." })) };
+      },
+    },
+  });
+
+  const result = await geminiService.generateAssistantResponse({
+    message: "hello",
+    history: [],
+    catalogue: { availableProducts: [], unavailableProducts: [] },
+  });
+  assert.equal(attempts, 2);
+  assert.equal(result.reply, "Recovered.");
+});
+
+test("Gemini retry exhaustion is bounded to two provider attempts", async () => {
+  process.env.GEMINI_API_KEY = "unit-test-5xx-exhaustion-key";
+  let attempts = 0;
+  geminiClientFactory.create = () => ({
+    models: {
+      generateContent: async () => {
+        attempts += 1;
+        const error = new Error("private provider failure detail");
+        error.status = 503;
         throw error;
       },
     },
@@ -479,8 +599,9 @@ test("Gemini provider failures are sanitized and timeouts use 504", async () => 
       history: [],
       catalogue: { availableProducts: [], unavailableProducts: [] },
     }),
-    (error) => error.statusCode === 504
+    (error) => error.statusCode === 503 && !error.message.includes("private")
   );
+  assert.equal(attempts, 2);
 });
 
 test("Gemini requests use bounded structured output and validate provider JSON", async () => {
@@ -505,8 +626,10 @@ test("Gemini requests use bounded structured output and validate provider JSON",
   assert.equal(result.reply, "A grounded answer.");
   assert.equal(requestParameters.model, "gemini-3.8-flash");
   assert.equal(requestParameters.config.responseMimeType, "application/json");
-  assert.equal(requestParameters.config.httpOptions.timeout, 15_000);
+  assert.equal(requestParameters.config.httpOptions.timeout, 30_000);
   assert.equal(requestParameters.config.httpOptions.retryOptions.attempts, 1);
+  assert.equal(requestParameters.config.thinkingConfig.thinkingLevel, "LOW");
+  assert.equal("temperature" in requestParameters.config, false);
   assert.ok(requestParameters.config.systemInstruction);
   assert.ok(requestParameters.config.responseSchema);
 

@@ -3,7 +3,9 @@ import { getGeminiApiKey } from "../config/geminiConfig.js";
 import ApiError from "../utils/ApiError.js";
 
 const MODEL_NAME = "gemini-3.8-flash";
-const REQUEST_TIMEOUT_MS = 15_000;
+const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_PROVIDER_ATTEMPTS = 2;
+const INITIAL_RETRY_DELAY_MS = 500;
 
 const SYSTEM_INSTRUCTION = [
   "You are GreenBasket's grocery assistant.",
@@ -135,8 +137,51 @@ function isTimeoutError(error) {
     error?.name === "TimeoutError" ||
     error?.name === "AbortError" ||
     error?.code === "ETIMEDOUT" ||
-    error?.status === 408
+    error?.status === 408 ||
+    error?.status === 504
   );
+}
+
+function getProviderFailureDetails(error) {
+  const status = Number.isInteger(error?.status)
+    ? error.status
+    : Number.isInteger(error?.statusCode)
+      ? error.statusCode
+      : undefined;
+  const providerCode = typeof error?.code === "string"
+    ? error.code.toUpperCase()
+    : "";
+
+  let category = "provider_error";
+  if (isTimeoutError(error)) category = "timeout";
+  else if (status === 401 || status === 403 || /UNAUTHENTICATED|PERMISSION_DENIED/.test(providerCode)) category = "authentication_or_permission";
+  else if (status === 429 || /RESOURCE_EXHAUSTED|RATE_LIMIT|QUOTA/.test(providerCode)) category = "quota_or_rate_limit";
+  else if (status === 404 || /NOT_FOUND|MODEL_NOT_FOUND/.test(providerCode)) category = "model_unavailable";
+  else if (status >= 500 || /INTERNAL|UNAVAILABLE|BAD_GATEWAY/.test(providerCode)) category = "provider_unavailable";
+  else if (error?.name === "TypeError" || /ECONN|ENOTFOUND|EAI_AGAIN|EHOST|ETIMEDOUT/.test(providerCode)) category = "network_error";
+
+  return { category, ...(status ? { providerStatus: status } : {}) };
+}
+
+function logProviderFailure(error) {
+  const details = getProviderFailureDetails(error);
+  // Never log provider messages, request data, headers, credentials, or keys.
+  console.error("Gemini provider request failed", {
+    model: MODEL_NAME,
+    ...details,
+  });
+  return details.category;
+}
+
+function isRetryableProviderFailure(error) {
+  const status = Number.isInteger(error?.status)
+    ? error.status
+    : error?.statusCode;
+  return isTimeoutError(error) || (Number.isInteger(status) && status >= 500 && status <= 599);
+}
+
+function wait(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
 function requireString(value, fieldName, maxLength) {
@@ -229,34 +274,43 @@ export const geminiService = {
     const ai = getGeminiClient();
     let response;
 
-    try {
-      response = await ai.models.generateContent({
-        model: MODEL_NAME,
-        contents: JSON.stringify({ message, history, catalogue }),
-        config: {
-          systemInstruction: SYSTEM_INSTRUCTION,
-          responseMimeType: "application/json",
-          responseSchema: RESPONSE_SCHEMA,
-          maxOutputTokens: 2200,
-          temperature: 0.35,
-          httpOptions: {
-            timeout: REQUEST_TIMEOUT_MS,
-            retryOptions: { attempts: 1 },
+    for (let attempt = 1; attempt <= MAX_PROVIDER_ATTEMPTS; attempt += 1) {
+      try {
+        response = await ai.models.generateContent({
+          model: MODEL_NAME,
+          contents: JSON.stringify({ message, history, catalogue }),
+          config: {
+            systemInstruction: SYSTEM_INSTRUCTION,
+            responseMimeType: "application/json",
+            responseSchema: RESPONSE_SCHEMA,
+            maxOutputTokens: 2200,
+            thinkingConfig: { thinkingLevel: "LOW" },
+            httpOptions: {
+              timeout: REQUEST_TIMEOUT_MS,
+              // The service retries only known timeout and 5xx failures below.
+              retryOptions: { attempts: 1 },
+            },
           },
-        },
-      });
-    } catch (error) {
-      if (isTimeoutError(error)) {
+        });
+        break;
+      } catch (error) {
+        const category = logProviderFailure(error);
+        if (attempt < MAX_PROVIDER_ATTEMPTS && isRetryableProviderFailure(error)) {
+          await wait(INITIAL_RETRY_DELAY_MS * 2 ** (attempt - 1));
+          continue;
+        }
+        if (category === "timeout") {
+          throw new ApiError(
+            504,
+            "The AI assistant request timed out. Please try again."
+          );
+        }
+
         throw new ApiError(
-          504,
-          "The AI assistant request timed out. Please try again."
+          503,
+          "The AI assistant is temporarily unavailable. Please try again later."
         );
       }
-
-      throw new ApiError(
-        503,
-        "The AI assistant is temporarily unavailable. Please try again later."
-      );
     }
 
     try {
